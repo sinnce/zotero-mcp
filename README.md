@@ -598,6 +598,11 @@ The caller sends an explicit allowed-domain set on `POST /bridge/download`. `GET
 5. A request that the 2.0.0 server would refuse is rejected before it is sent, with the same code and in the same check order as the server: a JSON body over 16384 bytes gives `REQUEST_TOO_LARGE`; a body that cannot be sent as JSON (a lone UTF-16 surrogate, or a `NaN` or infinite number) gives `INVALID_JSON`; an unsupported contract version gives `LEGACY_DISABLED` or `UNSUPPORTED_CONTRACT_VERSION`; a schema violation (for example a `session_name` outside `[a-z0-9][a-z0-9._-]{0,127}`, or an explicit `allowed_domains` list that is empty or has more than 32 entries), a DOI with leading or trailing whitespace, or a malformed candidate URL, or one with user info or a fragment, gives `INVALID_REQUEST`; a candidate URL that is not `https` gives `URL_SCHEME_BLOCKED`; an IP-address or malformed host, a malformed or duplicate allowlist entry, or a host outside the allowlist gives `DOMAIN_BLOCKED`. An explicit list is never filtered or truncated. Hosts are converted with the same UTS #46 processing as the server's URL parser (non-transitional, with the Bidi and ContextJ rules, Unicode 15.1), so a percent-encoded non-ASCII host or an `xn--` label gets the server's answer: a valid one is matched against the allowlist in its `xn--` form, an invalid one is a malformed URL (`INVALID_REQUEST`). The checks that need the server's session registry, DNS or browser (`SESSION_UNKNOWN`, `ADDRESS_BLOCKED`, `DESTINATION_UNRESOLVED`, `CAPABILITY_UNAVAILABLE`) stay on the server, and their codes are passed through. A local refusal carries the envelope the server would return: `contract_version` `2.0.0`, and the caller's `request_id` when it is a valid UUID (`null` for `REQUEST_TOO_LARGE`, `INVALID_JSON` or an invalid `request_id`).
 6. The returned `file_path` is never the bridge's staged file but a private copy (mode `0600` in a new temp directory) whose bytes matched the bridge-declared SHA-256 and size; the caller owns and deletes it. With `auto_ingest=true`, that same copy is the file ingested into Zotero, and it stays in place after the call returns. A staged artifact that fails verification returns an `ARTIFACT_*` error code instead: `ARTIFACT_NOT_REGULAR` only for a symlink, FIFO, socket, device or directory, `ARTIFACT_REPLACED` when a different regular file was swapped in during verification, and `ARTIFACT_UNREADABLE` when a regular file cannot be opened or read.
 
+Use `check_bridge_health` as the user-facing diagnostic for the local bridge
+server. Direct bridge-download calls are intentionally kept behind
+`acquire_paper` so resolver policy, Zotero ingest, and provenance stay in one
+pipeline.
+
 For LibProxy, `acquire_paper` has one extra source-backed behavior: if the DOI resolved to a LibProxy URL and you provided `session_name`, it first tries direct browser navigation to `https://doi.org/{doi}` through the browser session. If that still lands on an explicit paywall, it retries through the proxied institutional URL; any other failure of the direct attempt is terminal.
 
 **Usage example:**
@@ -633,6 +638,7 @@ When the input to `resolve_paper_access` is a URL, the resolver first checks whe
 | Default base URL | `http://127.0.0.1:9870` |
 | Download endpoint | `POST /bridge/download` |
 | Health check | `GET /bridge/health/ready` (`/bridge/health` is an alias) |
+| MCP diagnostic tool | `check_bridge_health` |
 | Session identifier | `session_name` string (e.g. `"libproxy-snu"`) |
 | Caller auth env | `ZOTERO_BRIDGE_TOKEN`, `BRIDGE_AUTH_TOKEN` or `BRIDGE_TOKEN`, same value as the server's `BRIDGE_TOKEN` |
 | Caller allowlist env | `BRIDGE_ALLOWED_DOMAINS`, optional comma-separated normalized extra hosts |
