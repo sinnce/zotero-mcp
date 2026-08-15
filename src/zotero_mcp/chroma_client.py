@@ -142,15 +142,21 @@ class GeminiEmbeddingFunction(EmbeddingFunction):
         )
 
     def __call__(self, input: Documents) -> Embeddings:
-        """Generate embeddings using Gemini API."""
+        """Generate embeddings using Gemini API.
+
+        Batches up to 100 documents per request (the API maximum) because the
+        free-tier quota is counted per request, not per document.
+        """
         embeddings = []
-        for text in input:
+        batch_size = 100
+        for start in range(0, len(input), batch_size):
+            chunk = list(input[start:start + batch_size])
             response = self.client.models.embed_content(
                 model=self.model_name,
-                contents=[text],
+                contents=chunk,
                 config=self.types.EmbedContentConfig(task_type="retrieval_document", title="Zotero library document"),
             )
-            embeddings.append(response.embeddings[0].values)
+            embeddings.extend(item.values for item in response.embeddings)
         return embeddings
 
     def embed_query(self, text: str) -> list[float]:
