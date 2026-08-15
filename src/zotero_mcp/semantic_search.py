@@ -932,7 +932,7 @@ class ZoteroSemanticSearch:
             # (25 × 8000 max tokens = 200k, well within the limit)
             batch_size = 25
             seen_items = 0
-            _failed_docs = []  # Collect failures for end-of-run retry
+            self._failed_docs = []  # Collect failures for end-of-run retry
             for i in range(0, len(all_items), batch_size):
                 batch = all_items[i:i + batch_size]
 
@@ -960,10 +960,10 @@ class ZoteroSemanticSearch:
                 logger.info(f"Processed {seen_items}/{total} items (added: {stats['added_items']}, skipped: {stats['skipped_items']})")
 
             # Retry any documents that failed during the main run
-            if _failed_docs:
+            if self._failed_docs:
                 try:
                     sys.stderr.write(f"\r{' ' * 120}\r")
-                    sys.stderr.write(f"\n  Retrying {len(_failed_docs)} failed items...\n")
+                    sys.stderr.write(f"\n  Retrying {len(self._failed_docs)} failed items...\n")
                 except Exception:
                     pass
 
@@ -972,7 +972,7 @@ class ZoteroSemanticSearch:
 
                 retry_ok = 0
                 retry_fail = 0
-                for doc, meta, doc_id in _failed_docs:
+                for doc, meta, doc_id in self._failed_docs:
                     try:
                         self.chroma_client.upsert_documents([doc], [meta], [doc_id])
                         retry_ok += 1
@@ -1090,7 +1090,7 @@ class ZoteroSemanticSearch:
                 # and retrying after all batches are done is more effective.
                 logger.warning(f"Batch upsert failed ({e}), saving for retry")
                 for j in range(len(documents)):
-                    _failed_docs.append((documents[j], metadatas[j], ids[j]))
+                    self._failed_docs.append((documents[j], metadatas[j], ids[j]))
 
         return stats
 
