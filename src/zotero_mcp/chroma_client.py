@@ -107,6 +107,12 @@ class GeminiEmbeddingFunction(EmbeddingFunction):
         self.model_name = model_name
         self.api_key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
         self.base_url = base_url or os.getenv("GEMINI_BASE_URL")
+        # Optional OpenRouter fallback for native free-tier quota exhaustion.
+        # OpenRouter serves the same Google embedding models (including preview
+        # ones) under the google/ prefix, so vectors stay in the same space.
+        self.openrouter_api_key = os.getenv("OPENROUTER_API_KEY")
+        self._use_fallback = False
+        self._last_native_response = None
         if not self.api_key:
             raise ValueError("Gemini API key is required")
 
@@ -141,8 +147,63 @@ class GeminiEmbeddingFunction(EmbeddingFunction):
             base_url=config.get("base_url"),
         )
 
+    @staticmethod
+    def _is_quota_error(exc: Exception) -> bool:
+        detail = str(exc)
+        return "RESOURCE_EXHAUSTED" in detail or "429" in detail
+
+    def _openrouter_embed(self, texts: list[str]) -> list[list[float]]:
+        """Embed through OpenRouter's OpenAI-compatible endpoint (same model)."""
+        import json as _json
+        import urllib.request
+
+        request = urllib.request.Request(
+            "https://openrouter.ai/api/v1/embeddings",
+            data=_json.dumps(
+                {"model": f"google/{self.model_name}", "input": texts}
+            ).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self.openrouter_api_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=120) as response:
+            payload = _json.loads(response.read().decode("utf-8"))
+        data = payload.get("data")
+        if not isinstance(data, list) or len(data) != len(texts):
+            raise RuntimeError(
+                f"OpenRouter embedding returned {0 if not isinstance(data, list) else len(data)} "
+                f"items for {len(texts)} inputs"
+            )
+        return [item["embedding"] for item in data]
+
+    def _embed_chunk(self, chunk: list[str], task_type: str) -> list[list[float]]:
+        """Native Gemini first; on quota exhaustion fall back to OpenRouter."""
+        if not self._use_fallback:
+            config_kwargs = {"task_type": task_type}
+            if task_type == "retrieval_document":
+                config_kwargs["title"] = "Zotero library document"
+            try:
+                response = self.client.models.embed_content(
+                    model=self.model_name,
+                    contents=chunk,
+                    config=self.types.EmbedContentConfig(**config_kwargs),
+                )
+                self._last_native_response = response
+                return [item.values for item in response.embeddings]
+            except Exception as exc:
+                if not (self._is_quota_error(exc) and self.openrouter_api_key):
+                    raise
+                logger.warning(
+                    "Gemini embedding quota exhausted; falling back to OpenRouter "
+                    "for the rest of this run"
+                )
+                self._use_fallback = True
+        return self._openrouter_embed(chunk)
+
     def __call__(self, input: Documents) -> Embeddings:
-        """Generate embeddings using Gemini API.
+        """Generate embeddings using Gemini API with OpenRouter quota fallback.
 
         Batches up to 100 documents per request (the API maximum) because the
         free-tier quota is counted per request, not per document.
@@ -151,26 +212,22 @@ class GeminiEmbeddingFunction(EmbeddingFunction):
         batch_size = 100
         for start in range(0, len(input), batch_size):
             chunk = list(input[start:start + batch_size])
-            response = self.client.models.embed_content(
-                model=self.model_name,
-                contents=chunk,
-                config=self.types.EmbedContentConfig(task_type="retrieval_document", title="Zotero library document"),
-            )
-            embeddings.extend(item.values for item in response.embeddings)
+            embeddings.extend(self._embed_chunk(chunk, "retrieval_document"))
         return embeddings
 
     def embed_query(self, text: str) -> list[float]:
         """Embed a query string using retrieval_query task type."""
-        response = self.client.models.embed_content(
-            model=self.model_name,
-            contents=[text],
-            config=self.types.EmbedContentConfig(
-                task_type="retrieval_query",
-            ),
-        )
-        self.last_query_usage = getattr(response, "usage_metadata", None) or getattr(response, "metadata", None)
-        self.last_query_statistics = getattr(response.embeddings[0], "statistics", None)
-        return response.embeddings[0].values
+        self.last_query_usage = None
+        self.last_query_statistics = None
+        self._last_native_response = None
+        vector = self._embed_chunk([text], "retrieval_query")[0]
+        # Usage metadata exists only for the native Gemini route; an OpenRouter
+        # fallback leaves both attributes None so callers can tell the routes apart.
+        response = self._last_native_response
+        if response is not None:
+            self.last_query_usage = getattr(response, "usage_metadata", None) or getattr(response, "metadata", None)
+            self.last_query_statistics = getattr(response.embeddings[0], "statistics", None)
+        return vector
 
     def truncate(self, text: str, max_tokens: int) -> str:
         """Truncate using character-based estimation for Gemini (~4 chars/token)."""
