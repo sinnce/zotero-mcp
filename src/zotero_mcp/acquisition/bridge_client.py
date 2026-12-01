@@ -160,6 +160,19 @@ class BridgeDownloadResult:
     ack_required: bool | None = None
 
 
+AckOutcome = Literal["accepted", "rejected"]
+
+
+@dataclass(frozen=True)
+class BridgeAckResult:
+    status: Literal["acknowledged", "failed"]
+    request_id: str | None = None
+    transfer_id: str | None = None
+    outcome: AckOutcome | None = None
+    already_acknowledged: bool | None = None
+    error_code: str | None = None
+
+
 @dataclass
 class BridgeHealthResult:
     available: bool
@@ -229,6 +242,28 @@ def _derived_allowed_domains(candidate_url: object, extra_domains: str) -> list[
         if domain and domain not in domains:
             domains.append(domain)
     return domains[:_MAX_ALLOWED_DOMAINS]
+
+
+def bridge_request_payload(request: BridgeDownloadRequest) -> dict:
+    # An explicit allowlist is authoritative and is checked whole: it is
+    # never filtered or truncated into another list.
+    allowed_domains: object
+    if request.allowed_domains is None:
+        allowed_domains = _derived_allowed_domains(request.candidate_url, os.environ.get("BRIDGE_ALLOWED_DOMAINS", ""))
+    elif isinstance(request.allowed_domains, (list, tuple)):
+        allowed_domains = list(request.allowed_domains)
+    else:
+        allowed_domains = request.allowed_domains  # the schema check refuses it
+    return {
+        "contract_version": request.contract_version,
+        "request_id": request.request_id,
+        "doi": request.doi,
+        "candidate_url": request.candidate_url,
+        "session_name": request.session_name,
+        "expected_artifact": request.expected_artifact,
+        "timeout_ms": request.timeout_ms,
+        "allowed_domains": allowed_domains,
+    }
 
 
 def _is_uuid(value: object) -> bool:
@@ -618,27 +653,7 @@ class BridgeClient:
             return self._auth_unusable_result()
         if not self._base_url_valid:
             return self._url_invalid_result()
-        # An explicit allowlist is authoritative and is checked whole: it is
-        # never filtered or truncated into another list.
-        allowed_domains: object
-        if request.allowed_domains is None:
-            allowed_domains = _derived_allowed_domains(
-                request.candidate_url, os.environ.get("BRIDGE_ALLOWED_DOMAINS", "")
-            )
-        elif isinstance(request.allowed_domains, (list, tuple)):
-            allowed_domains = list(request.allowed_domains)
-        else:
-            allowed_domains = request.allowed_domains  # the schema check refuses it
-        payload = {
-            "contract_version": request.contract_version,
-            "request_id": request.request_id,
-            "doi": request.doi,
-            "candidate_url": request.candidate_url,
-            "session_name": request.session_name,
-            "expected_artifact": request.expected_artifact,
-            "timeout_ms": request.timeout_ms,
-            "allowed_domains": allowed_domains,
-        }
+        payload = bridge_request_payload(request)
         # Refuse, with the server's own code, any payload the 2.0.0 server
         # would refuse before browser work (version, schema, destination).
         refused = bridge_policy.request_error(payload)
@@ -665,6 +680,50 @@ class BridgeClient:
         except Exception:  # httpx.HTTPError or any other transport failure
             return self._unreachable_result()
         return self._parse_download_response(response, request_id, sent_domains) or self._response_invalid_result()
+
+    def ack(self, request_id: str, transfer_id: str, outcome: AckOutcome) -> BridgeAckResult:
+        headers = self._headers()
+        if headers is None:
+            return BridgeAckResult("failed", error_code=self._auth_unusable_result().error_code)
+        if not self._base_url_valid:
+            return BridgeAckResult("failed", error_code=BRIDGE_URL_INVALID)
+        if not _is_uuid(request_id) or not _is_uuid(transfer_id) or outcome not in ("accepted", "rejected"):
+            return BridgeAckResult("failed", error_code="INVALID_REQUEST")
+        try:
+            response = httpx.post(
+                f"{self.base_url}/bridge/transfers/{transfer_id}/ack",
+                json={"contract_version": BRIDGE_CONTRACT_VERSION, "request_id": request_id, "outcome": outcome},
+                headers=headers,
+                timeout=30.0,
+            )
+        except _URL_ERRORS:
+            return BridgeAckResult("failed", error_code=BRIDGE_URL_INVALID)
+        except (httpx.TimeoutException, TimeoutError):
+            return BridgeAckResult("failed", error_code="TIMEOUT")
+        except (httpx.HTTPError, OSError):
+            return BridgeAckResult("failed", error_code=BRIDGE_UNREACHABLE)
+        if response.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+            return BridgeAckResult("failed", error_code=BRIDGE_RESPONSE_INVALID)
+        if response.status_code != 200:
+            failed = self._parse_download_response(response, request_id, [])
+            return BridgeAckResult("failed", error_code=failed.error_code if failed else BRIDGE_RESPONSE_INVALID)
+        try:
+            data = response.json()
+        except (ValueError, TypeError):
+            data = None
+        keys = {"contract_version", "request_id", "transfer_id", "status", "outcome", "already_acknowledged"}
+        if (
+            not isinstance(data, dict)
+            or set(data) != keys
+            or data["contract_version"] != BRIDGE_CONTRACT_VERSION
+            or data["request_id"] != request_id
+            or data["transfer_id"] != transfer_id
+            or data["status"] != "acknowledged"
+            or data["outcome"] != outcome
+            or type(data["already_acknowledged"]) is not bool
+        ):
+            return BridgeAckResult("failed", error_code=BRIDGE_RESPONSE_INVALID)
+        return BridgeAckResult("acknowledged", request_id, transfer_id, outcome, data["already_acknowledged"])
 
     def health(self) -> BridgeHealthResult:
         headers = self._headers()

@@ -4,26 +4,35 @@ import asyncio
 import logging
 import shutil
 import tempfile
+import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
 from fastmcp import Context
-
 from zotero_mcp._app import mcp
 from zotero_mcp.acquisition.async_bridge_client import AsyncBridgeClient as BridgeClient
 from zotero_mcp.acquisition.bridge_client import (
     ARTIFACT_SNAPSHOT_FAILED,
     BRIDGE_AUTH_INVALID,
     BRIDGE_HEALTH_INVALID,
+    BRIDGE_NOT_CONFIGURED,
     BRIDGE_RESPONSE_INVALID,
     BridgeDownloadRequest,
     snapshot_bridge_artifact,
 )
+from zotero_mcp.acquisition.bridge_ownership import BridgeOwnershipError
+from zotero_mcp.acquisition.bridge_requests import bind_candidates, tool_job_identity
 from zotero_mcp.acquisition.config import load_acquisition_config
 from zotero_mcp.acquisition.download import ArtifactDownloader
 from zotero_mcp.acquisition.ingest import ingest_paper
 from zotero_mcp.acquisition.resolver import resolve_access
-from zotero_mcp.acquisition.types import PipelineError, ProvenanceMetadata
+from zotero_mcp.acquisition.types import (
+    AccessLocation,
+    AccessResolution,
+    PipelineError,
+    ProvenanceMetadata,
+)
+from zotero_mcp.acquisition.verified_bridge import VerifiedBridgeAcquisition
 from zotero_mcp.tools._helpers import _get_write_client
 
 logger = logging.getLogger(__name__)
@@ -179,16 +188,56 @@ async def acquire_paper(
     session_name: str | None = None,
     auto_ingest: bool | None = None,
     ctx: Context | None = None,
+    bridge_job_id: str | None = None,
 ) -> dict:
+    """Acquire a paper. A durable bridge job uses the same lowercase UUID across retries."""
     config = load_acquisition_config()
     effective_auto_ingest = config.auto_ingest if auto_ingest is None else auto_ingest
-    resolution = await resolve_access(identifier, config)
+    bridge = None
+    owner = None
+    identity = None
+    if bridge_job_id is not None:
+        bridge = BridgeClient()
+        if not bridge.configured:
+            return _bridge_failure(BRIDGE_NOT_CONFIGURED, "Durable jobs require a configured bridge")
+        if not session_name:
+            return _bridge_failure(BRIDGE_SESSION_REQUIRED, "A durable job requires a bridge session")
+        try:
+            owner = VerifiedBridgeAcquisition.from_environment(bridge)
+            identity = tool_job_identity(
+                owner.store, bridge_job_id, identifier, session_name, auto_ingest, effective_auto_ingest
+            )
+            replay = await owner.resume_tool(identity, effective_auto_ingest)
+        except BridgeOwnershipError as exc:
+            return _bridge_failure(exc.code, "Durable bridge job verification failed")
+        if replay is not None:
+            result, role, metadata = replay
+            if result.status != "complete":
+                return _bridge_download_failure(result)
+            resolution = _ingest_resolution(metadata) if effective_auto_ingest else None
+            message = _bridge_message(role, session_name)
+            return _owned_bridge_output(
+                ctx, resolution, identifier, result, session_name, role, message, effective_auto_ingest
+            )
 
+    resolution = await resolve_access(identifier, config)
     if not resolution or not resolution.best_location:
         return {"status": "failed", "message": f"Could not resolve: {identifier}"}
-
     location = resolution.best_location
-
+    if owner is not None:
+        return await _acquire_via_bridge(
+            ctx,
+            bridge,
+            config,
+            resolution,
+            location,
+            identifier,
+            session_name,
+            effective_auto_ingest,
+            owner=owner,
+            job_id=bridge_job_id,
+            identity=identity,
+        )
     bridge = BridgeClient()
     if bridge.configured:
         # A configured bridge is the only acquisition channel: every failure
@@ -220,62 +269,102 @@ async def acquire_paper(
 
 
 async def _acquire_via_bridge(
-    ctx, bridge, config, resolution, location, identifier: str, session_name: str | None, auto_ingest: bool
+    ctx,
+    bridge,
+    config,
+    resolution,
+    location,
+    identifier: str,
+    session_name: str | None,
+    auto_ingest: bool,
+    *,
+    owner: VerifiedBridgeAcquisition | None = None,
+    job_id: str | None = None,
+    identity: dict | None = None,
 ) -> dict:
     if not session_name:
         return _bridge_failure(BRIDGE_SESSION_REQUIRED, "Bridge is configured; a session_name is required")
-    health = await bridge.health()
-    if health.error_code in _BRIDGE_AUTH_FAILURE_CODES:
-        return _bridge_auth_failure(health.error_code)
-    if not health.available:
-        # BRIDGE_UNREACHABLE, CAPABILITY_UNAVAILABLE (not ready) or
-        # BRIDGE_HEALTH_INVALID; a result without a code is treated as invalid.
-        return _bridge_failure(health.error_code or BRIDGE_HEALTH_INVALID, "Bridge is not available")
+    if owner is None:
+        health = await bridge.health()
+        if health.error_code in _BRIDGE_AUTH_FAILURE_CODES:
+            return _bridge_auth_failure(health.error_code)
+        if not health.available:
+            return _bridge_failure(health.error_code or BRIDGE_HEALTH_INVALID, "Bridge is not available")
 
     bridge_identifier = _bridge_doi(identifier, resolution)
-    if _should_try_direct_before_libproxy(config, resolution, location, session_name):
-        # Direct publisher access through the same bridge session first; the
-        # libproxy URL is tried only after an explicit paywall answer.
-        direct_result = await bridge.download(
-            BridgeDownloadRequest(
-                doi=bridge_identifier,
-                candidate_url=f"https://doi.org/{resolution.identifier_value}",
-                session_name=session_name,
-            )
-        )
-        if direct_result.status == "complete" and direct_result.file_path:
-            return await _complete_bridge_download(
-                ctx,
-                resolution,
-                identifier,
-                direct_result,
-                session_name,
-                access_source="direct",
-                message="Downloaded via direct browser access",
-                auto_ingest=auto_ingest,
-            )
-        if not _is_explicit_paywall(direct_result):
-            return _bridge_download_failure(direct_result)
-
-    result = await bridge.download(
-        BridgeDownloadRequest(
+    primary = BridgeDownloadRequest(doi=bridge_identifier, candidate_url=location.url, session_name=session_name)
+    direct_first = _should_try_direct_before_libproxy(config, resolution, location, session_name)
+    candidates = []
+    if direct_first:
+        direct = BridgeDownloadRequest(
             doi=bridge_identifier,
-            candidate_url=location.url,
+            candidate_url=f"https://doi.org/{resolution.identifier_value}",
             session_name=session_name,
         )
+        direct_job = str(uuid.uuid5(uuid.UUID(job_id), "direct-publisher")) if job_id is not None else None
+        candidates.append((direct, direct_job, "direct", _bridge_message("direct", session_name)))
+    candidates.append((primary, job_id, "institutional", _bridge_message("institutional", session_name)))
+
+    if owner is not None:
+        try:
+            await asyncio.to_thread(
+                bind_candidates,
+                owner.store,
+                identity,
+                candidates,
+                _ingest_metadata(resolution) if auto_ingest else None,
+            )
+        except BridgeOwnershipError as exc:
+            return _bridge_failure(exc.code, "Durable bridge job verification failed")
+
+    for request, candidate_job, access_source, message in candidates:
+        result = await owner.acquire(candidate_job, request) if owner is not None else await bridge.download(request)
+        if result.status == "complete" and result.file_path:
+            if owner is not None:
+                return _owned_bridge_output(
+                    ctx, resolution, identifier, result, session_name, access_source, message, auto_ingest
+                )
+            return await _complete_bridge_download(
+                ctx, resolution, identifier, result, session_name, access_source, message, auto_ingest
+            )
+        if access_source != "direct" or not _is_explicit_paywall(result):
+            return _bridge_download_failure(result)
+    raise AssertionError("Expected a terminal bridge candidate")
+
+
+def _bridge_message(role: str, session: str) -> str:
+    return "Downloaded via direct browser access" if role == "direct" else f"Downloaded via bridge session '{session}'"
+
+
+def _ingest_metadata(resolution) -> dict:
+    metadata = resolution.metadata or {}
+    return {
+        "identifier_type": resolution.identifier_type,
+        "identifier_value": resolution.identifier_value,
+        "access_method": resolution.best_location.access_method,
+        "metadata": {
+            key: metadata[key] for key in ("title", "authors", "journal", "year", "abstract") if key in metadata
+        },
+    }
+
+
+def _ingest_resolution(saved: dict) -> AccessResolution:
+    return AccessResolution(
+        identifier_type=saved["identifier_type"],
+        identifier_value=saved["identifier_value"],
+        metadata=saved["metadata"],
+        best_location=AccessLocation(url="", access_method=saved["access_method"]),
     )
-    if result.status == "complete" and result.file_path:
-        return await _complete_bridge_download(
-            ctx,
-            resolution,
-            identifier,
-            result,
-            session_name,
-            access_source="institutional",
-            message=f"Downloaded via bridge session '{session_name}'",
-            auto_ingest=auto_ingest,
-        )
-    return _bridge_download_failure(result)
+
+
+def _owned_bridge_output(ctx, resolution, identifier, result, session_name, access_source, message, auto_ingest):
+    # The owner reopens and hashes the final file and the producer verifies it again before accepted ACK.
+    out = _build_bridge_output(session_name, access_source, message, result.file_path)
+    if auto_ingest:
+        item_key = _run_auto_ingest(ctx, resolution, result.file_path, identifier)
+        if item_key:
+            out["zotero_item_key"] = item_key
+    return out
 
 
 def _bridge_download_failure(result) -> dict:
