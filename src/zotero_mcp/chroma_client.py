@@ -502,53 +502,38 @@ class ChromaClient:
             # Set up embedding function
             self.embedding_function = self._create_embedding_function()
 
-            # Get or create collection with the configured embedding function.
-            # If the user switched embedding models, the persisted collection
-            # will have stale config.  Detect the mismatch and drop/recreate.
+            recovery = (
+                "Keep the original index as a backup. To rebuild, set "
+                "ZOTERO_MCP_CHROMA_DB_PATH to a new empty directory and run zotero-mcp update-db."
+            )
             try:
                 self.collection = self.client.get_or_create_collection(
                     name=self.collection_name, embedding_function=self.embedding_function
                 )
-
-                # ChromaDB may silently persist the old embedding function config.
-                # Check if the stored config matches what we want; if not, recreate.
-                stored_config = getattr(self.collection, "metadata", {}) or {}
-                if not stored_config:
-                    # Try reading config from the collection's config_json_str
-                    try:
-                        import json as _json
-
-                        rows = self.client._sysdb.get_collections(name=self.collection_name)
-                        if rows:
-                            raw = getattr(rows[0], "config_json_str", None) or "{}"
-                            cfg = _json.loads(raw)
-                            ef_cfg = cfg.get("embedding_function", {}).get("config", {})
-                            stored_model = ef_cfg.get("model_name", "")
-                            # Compare stored model with configured model
-                            configured_model = getattr(self.embedding_function, "model_name", None)
-                            if stored_model and configured_model and stored_model != configured_model:
-                                logger.warning(
-                                    f"Stored embedding model '{stored_model}' differs from "
-                                    f"configured '{configured_model}'. Resetting collection."
-                                )
-                                self.client.delete_collection(name=self.collection_name)
-                                self.collection = self.client.create_collection(
-                                    name=self.collection_name, embedding_function=self.embedding_function
-                                )
-                    except Exception:
-                        pass  # Best-effort check; proceed with existing collection
-
-            except Exception as e:
-                if "embedding function conflict" in str(e).lower():
-                    logger.warning(
-                        f"Embedding model changed to '{self.embedding_model}'. Resetting collection for rebuild."
-                    )
-                    self.client.delete_collection(name=self.collection_name)
-                    self.collection = self.client.create_collection(
-                        name=self.collection_name, embedding_function=self.embedding_function
-                    )
-                else:
+            except ValueError as error:
+                if "embedding function conflict" not in str(error).lower():
                     raise
+                raise ValueError(f"Cannot open collection {self.collection_name!r}. {error}. {recovery}") from error
+
+            # Chroma checks provider names but can accept different models of the
+            # same provider, and treats the default embedding function as a wildcard.
+            configuration = getattr(self.collection, "configuration_json", None)
+            if configuration is None and hasattr(self.client, "_sysdb"):
+                rows = self.client._sysdb.get_collections(name=self.collection_name)
+                if rows:
+                    configuration = json.loads(getattr(rows[0], "config_json_str", None) or "{}")
+            stored = (configuration or {}).get("embedding_function") or {}
+            stored_name = stored.get("name")
+            configured_name = self.embedding_function.name() if hasattr(self.embedding_function, "name") else None
+            stored_model = (stored.get("config") or {}).get("model_name")
+            configured_model = getattr(self.embedding_function, "model_name", None)
+            if ((stored_name and configured_name and stored_name != configured_name)
+                    or (stored_model and configured_model and stored_model != configured_model)):
+                raise ValueError(
+                    f"Cannot open collection {self.collection_name!r}: stored embedding "
+                    f"{stored_name!r} ({stored_model!r}) differs from configured "
+                    f"{configured_name!r} ({configured_model!r}). {recovery}"
+                )
 
     def _create_embedding_function(self) -> EmbeddingFunction:
         """Create the appropriate embedding function based on configuration."""
