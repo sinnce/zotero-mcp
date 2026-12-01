@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import re
 import stat
+import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import replace
 
 from . import bridge_policy
@@ -22,7 +25,7 @@ def _unique_keys(pairs: list[tuple]) -> dict:
     return obj
 
 
-def _read_record(directory: int, name: str, limit: int = 4096) -> dict | None:
+def _read_bytes(directory: int, name: str, limit: int) -> bytes | None:
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     except FileNotFoundError:
@@ -32,12 +35,21 @@ def _read_record(directory: int, name: str, limit: int = 4096) -> dict | None:
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
             raise BridgeOwnershipError("STORAGE_FAILURE")
         raw = handle.read(limit + 1)
-    if not 1 <= len(raw) <= limit:
+    if len(raw) > limit:
         raise BridgeOwnershipError("STORAGE_FAILURE")
+    return raw
+
+
+def _decode(raw: bytes) -> dict:
     obj = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
     if not isinstance(obj, dict) or _encode(obj) != raw:
         raise BridgeOwnershipError("STORAGE_FAILURE")
     return obj
+
+
+def _read_record(directory: int, name: str, limit: int = 4096) -> dict | None:
+    raw = _read_bytes(directory, name, limit)
+    return None if raw is None else _decode(raw)
 
 
 def _encode(value: object) -> bytes:
@@ -73,20 +85,115 @@ def _request_record(job_id: str, profile_id: str, request: BridgeDownloadRequest
     return record, replace(request, request_id=request_id, allowed_domains=domains)
 
 
-def _publish(directory: int, name: str, raw: bytes) -> None:
-    temp = "." + name + "." + uuid.uuid4().hex + ".part"
-    fd = os.open(temp, os.O_EXCL | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+def _stat_record(directory: int, name: str) -> os.stat_result | None:
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+        raise BridgeOwnershipError("STORAGE_FAILURE")
+    return info
+
+
+@contextmanager
+def _requests_lock(directory: int):
+    deadline = time.monotonic() + 2
+    while True:
         try:
-            os.link(temp, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
-        except FileExistsError:
-            pass  # Another caller published this job's immutable request first.
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise BridgeOwnershipError("STORAGE_FAILURE") from None
+            time.sleep(0.01)
+    try:
+        yield
     finally:
-        os.unlink(temp, dir_fd=directory)
+        fcntl.flock(directory, fcntl.LOCK_UN)
+
+
+def _publication_names(directory, final, part, fence):
+    entries = [_stat_record(directory, entry) for entry in (final, part, fence)]
+    present = [entry for entry in entries if entry is not None]
+    if present and (
+        present[0].st_nlink != len(present) or not all(os.path.samestat(present[0], entry) for entry in present)
+    ):
+        raise BridgeOwnershipError("STORAGE_FAILURE")
+    if entries[2] and not (entries[1] or entries[0]):
+        raise BridgeOwnershipError("STORAGE_FAILURE")
+    return entries
+
+
+@contextmanager
+def _record(directory: int, name: str, proposed: dict | None, limit: int = 4096):
+    """Reconcile one job's create-once record while holding the pinned directory lock."""
+    part = "." + name + ".part"
+    fence = "." + name + ".fence"
+    with _requests_lock(directory):
+        final, pending, enrolled = _publication_names(directory, name, part, fence)
+        incomplete = False
+        if final:
+            value = _read_record(directory, name, limit)
+            if value is None:
+                raise BridgeOwnershipError("STORAGE_FAILURE")
+        elif pending:
+            raw = _read_bytes(directory, part, limit)
+            if raw is None:
+                raise BridgeOwnershipError("STORAGE_FAILURE")
+            try:
+                value = _decode(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                # No payload byte is written until the two private names attest the same
+                # inode. An empty first allocation can also be retried before enrollment.
+                if raw and not enrolled:
+                    raise BridgeOwnershipError("STORAGE_FAILURE") from None
+                incomplete = True
+                value = proposed
+        else:
+            value = proposed
+        if value is not None and len(_encode(value)) > limit:
+            raise BridgeOwnershipError("REQUEST_TOO_LARGE")
+        yield value  # Validate job identity, inputs and candidate commitments before publishing.
+        if value is None and not incomplete:
+            return
+        if final is None:
+            if pending is None:
+                fd = os.open(part, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+            else:
+                fd = os.open(part, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, "r+b") as handle:
+                created = os.fstat(handle.fileno())
+                if pending and not os.path.samestat(created, pending):
+                    raise BridgeOwnershipError("STORAGE_FAILURE")
+                if value is not None and enrolled is None:
+                    os.link(part, fence, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                    os.fsync(directory)
+                _, staged, claim = _publication_names(directory, name, part, fence)
+                if not staged or not os.path.samestat(created, staged) or (value is not None and not claim):
+                    raise BridgeOwnershipError("STORAGE_FAILURE")
+                if incomplete or pending is None:
+                    # A crash during deletion must leave either an enrolled inode or an
+                    # empty unclaimed allocation. Never truncate a linked final record.
+                    handle.truncate(0)
+                    if value is not None:
+                        handle.write(_encode(value))
+                    handle.flush()
+                os.fsync(handle.fileno())
+            if value is not None:
+                if _read_bytes(directory, part, limit) != _encode(value):
+                    raise BridgeOwnershipError("STORAGE_FAILURE")
+                os.link(part, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        final, pending, enrolled = _publication_names(directory, name, part, fence)
+        if value is not None and not final:
+            raise BridgeOwnershipError("STORAGE_FAILURE")
+        # Sync the winning final name before releasing either temporary link.
+        os.fsync(directory)
+        if enrolled:
+            os.unlink(fence, dir_fd=directory)
+        if pending:
+            os.unlink(part, dir_fd=directory)
+        if enrolled or pending:
+            os.fsync(directory)
 
 
 def load_or_create_request(
@@ -101,16 +208,13 @@ def load_or_create_request(
     record, pinned = _request_record(job_id, store.profile_id, request)
     name = job_id + ".json"
     try:
-        with store.requests_directory() as directory:
-            saved = _read_record(directory, name)
-            if saved is None and existing_only:
-                return None
+        with (
+            store.requests_directory() as directory,
+            _record(directory, name, None if existing_only else record) as saved,
+        ):
             if saved is None:
-                _publish(directory, name, _encode(record))
-                saved = _read_record(directory, name)
-            # This also completes a predecessor's link-before-dir-sync interruption.
-            os.fsync(directory)
-            if saved is None or set(saved) != set(record) or type(saved["version"]) is not int or saved["version"] != 1:
+                return None
+            if set(saved) != set(record) or type(saved["version"]) is not int or saved["version"] != 1:
                 raise BridgeOwnershipError("STORAGE_FAILURE")
             request_id = saved["request_id"]
             if (
@@ -137,18 +241,11 @@ def acquisition_binding(
         raise BridgeOwnershipError("INVALID_REQUEST")
     name = job_id + ".acquisition.json"
     try:
-        with store.requests_directory() as directory:
-            current = _read_record(directory, name, limit=65536)
-            if current is None and proposed is None:
-                return None
+        candidate = {**expected, **proposed} if proposed is not None else None
+        with store.requests_directory() as directory, _record(directory, name, candidate, 65536) as current:
             if current is None:
-                raw = _encode({**expected, **proposed})
-                if len(raw) > 65536:
-                    raise BridgeOwnershipError("REQUEST_TOO_LARGE")
-                _publish(directory, name, raw)
-                current = _read_record(directory, name, limit=65536)
-            os.fsync(directory)
-            if current is None or set(current) != set(expected) | {"candidates", "ingest"}:
+                return None
+            if set(current) != set(expected) | {"candidates", "ingest"}:
                 raise BridgeOwnershipError("STORAGE_FAILURE")
             if any(current[k] != v or type(current[k]) is not type(v) for k, v in expected.items()):
                 raise BridgeOwnershipError("INVALID_REQUEST")

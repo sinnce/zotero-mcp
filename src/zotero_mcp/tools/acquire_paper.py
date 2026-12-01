@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
 import tempfile
 import uuid
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from fastmcp import Context
@@ -20,8 +22,6 @@ from zotero_mcp.acquisition.bridge_client import (
     BridgeDownloadRequest,
     snapshot_bridge_artifact,
 )
-from zotero_mcp.acquisition.bridge_ownership import BridgeOwnershipError
-from zotero_mcp.acquisition.bridge_requests import bind_candidates, tool_job_identity
 from zotero_mcp.acquisition.config import load_acquisition_config
 from zotero_mcp.acquisition.download import ArtifactDownloader
 from zotero_mcp.acquisition.ingest import ingest_paper
@@ -32,8 +32,10 @@ from zotero_mcp.acquisition.types import (
     PipelineError,
     ProvenanceMetadata,
 )
-from zotero_mcp.acquisition.verified_bridge import VerifiedBridgeAcquisition
 from zotero_mcp.tools._helpers import _get_write_client
+
+if TYPE_CHECKING:
+    from zotero_mcp.acquisition.verified_bridge import VerifiedBridgeAcquisition
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +204,17 @@ async def acquire_paper(
             return _bridge_failure(BRIDGE_NOT_CONFIGURED, "Durable jobs require a configured bridge")
         if not session_name:
             return _bridge_failure(BRIDGE_SESSION_REQUIRED, "A durable job requires a bridge session")
+        if os.name != "posix" or not all(hasattr(os, flag) for flag in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK")):
+            return _bridge_failure("CAPABILITY_UNAVAILABLE", "Local durable bridge transfer is unavailable")
+        try:
+            from zotero_mcp.acquisition.bridge_requests import tool_job_identity
+        except ModuleNotFoundError as exc:
+            if exc.name != "fcntl":
+                raise
+            return _bridge_failure("CAPABILITY_UNAVAILABLE", "Local durable bridge transfer is unavailable")
+        from zotero_mcp.acquisition.bridge_ownership import BridgeOwnershipError
+        from zotero_mcp.acquisition.verified_bridge import VerifiedBridgeAcquisition
+
         try:
             owner = VerifiedBridgeAcquisition.from_environment(bridge)
             identity = tool_job_identity(
@@ -306,6 +319,9 @@ async def _acquire_via_bridge(
     candidates.append((primary, job_id, "institutional", _bridge_message("institutional", session_name)))
 
     if owner is not None:
+        from zotero_mcp.acquisition.bridge_ownership import BridgeOwnershipError
+        from zotero_mcp.acquisition.bridge_requests import bind_candidates
+
         try:
             await asyncio.to_thread(
                 bind_candidates,
