@@ -2,7 +2,14 @@ from __future__ import annotations
 
 import asyncio
 
-from .bridge_client import BridgeClient, BridgeDownloadRequest, BridgeDownloadResult, BridgeHealthResult
+from .bridge_client import (
+    AckOutcome,
+    BridgeAckResult,
+    BridgeClient,
+    BridgeDownloadRequest,
+    BridgeDownloadResult,
+    BridgeHealthResult,
+)
 
 
 class AsyncBridgeClient:
@@ -23,6 +30,9 @@ class AsyncBridgeClient:
 
     async def download(self, request: BridgeDownloadRequest) -> BridgeDownloadResult:
         return await asyncio.to_thread(self._sync_client.download, request)
+
+    async def ack(self, request_id: str, transfer_id: str, outcome: AckOutcome) -> BridgeAckResult:
+        return await asyncio.to_thread(self._sync_client.ack, request_id, transfer_id, outcome)
 
     async def health(self) -> BridgeHealthResult:
         return await asyncio.to_thread(self._sync_client.health)
