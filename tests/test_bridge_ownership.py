@@ -314,3 +314,16 @@ def test_moved_object_directory_cannot_publish_receipt(sample):
         store(after_object_publish=move_owned_objects).adopt(result)
     assert not list((owner / "receipts").iterdir())
     assert (owner / "retained-objects" / (TID + ".pdf")).read_bytes() == PDF
+
+
+def test_digest_matched_malformed_pdf_header_cannot_publish_object(sample):
+    owner, producer, result, store = sample
+    malformed = PDF.replace(b"%PDF-", b"%PDFx", 1)
+    Path(result.file_path).write_bytes(malformed)
+    with closing(sqlite3.connect(producer / "transfers-v1.sqlite3")) as con:
+        con.execute("UPDATE rows SET sha256=?", (sha(malformed),))
+        con.commit()
+    with pytest.raises(BridgeOwnershipError, match="STORAGE_FAILURE"):
+        store().adopt(dataclasses.replace(result, sha256=sha(malformed)))
+    assert not list((owner / "objects").iterdir())
+    assert not list((owner / "receipts").iterdir())

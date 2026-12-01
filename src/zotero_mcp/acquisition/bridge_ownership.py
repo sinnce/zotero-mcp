@@ -177,7 +177,7 @@ def _pdf(parent, name, digest, size, deadline, *, copy_to=None):
             if not chunk:
                 break
             if count == 0:
-                _check(chunk.startswith(b"%PDF"))
+                _check(chunk.startswith(b"%PDF-"))
             count += len(chunk)
             _check(count <= size)
             hash_state.update(chunk)
