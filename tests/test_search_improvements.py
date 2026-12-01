@@ -220,7 +220,7 @@ class TestFallbackCascade:
     def test_returns_not_found_when_all_fail(self, monkeypatch, tmp_path):
         self._setup(monkeypatch, {})  # Nothing found for any query
         # Point config path to a nonexistent location so semantic search is skipped
-        monkeypatch.setattr(search_module, "Path", lambda *a: tmp_path / "nonexistent")
+        monkeypatch.setenv("ZOTERO_MCP_CONFIG_PATH", str(tmp_path / "nonexistent"))
 
         ctx = DummyContext()
         result = search_module.search_items(query="Nonexistent 9999", ctx=ctx)
@@ -454,10 +454,9 @@ class TestVerificationGuidance:
         fake_create = MagicMock(return_value=fake_sem)
 
         # Make config path exist
-        config_dir = tmp_path / ".config" / "zotero-mcp"
-        config_dir.mkdir(parents=True)
-        (config_dir / "config.json").write_text("{}")
-        monkeypatch.setattr(search_module.Path, "home", lambda: tmp_path)
+        config_path = tmp_path / "config.json"
+        config_path.write_text("{}")
+        monkeypatch.setenv("ZOTERO_MCP_CONFIG_PATH", str(config_path))
 
         monkeypatch.setattr(
             "zotero_mcp.semantic_search.create_semantic_search", fake_create
@@ -466,7 +465,9 @@ class TestVerificationGuidance:
         ctx = DummyContext()
         result = search_module.search_items(query="Nonexistent Paper 2099", ctx=ctx)
 
-        assert "may NOT be" in result or "semantic" in result.lower()
+        fake_create.assert_called_once_with(str(config_path))
+        assert "Semantic Hit" in result
+        assert "may NOT be" in result
 
 
 # ---------------------------------------------------------------------------
