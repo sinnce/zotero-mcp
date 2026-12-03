@@ -208,3 +208,82 @@ async def test_missing_reply_after_dispatch_never_redownloads(case, monkeypatch)
         assert (await run())["status"] == "failed"
     assert (await run())["error_code"] == "BRIDGE_DISPATCH_UNCERTAIN"
     assert (remote["downloads"], remote["acks"]) == (1, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "variant,expected",
+    [
+        ("enrolled", "complete"),
+        ("citation_in_prose", "failed"),
+        ("two_identifiers", "failed"),
+        ("concatenated_identifiers", "failed"),
+        ("incorrect_volume", "failed"),
+        ("different_title", "failed"),
+        ("no_info_title", "failed"),
+        ("conflicting_info", "failed"),
+        ("conflicting_xmp", "failed"),
+        ("body_only", "failed"),
+        ("changed_registry", "failed"),
+    ],
+)
+async def test_subject_publication_identity_through_acquisition(case, variant, expected):
+    from test_institutional_identity import xml
+
+    run, remote, path = case
+    spec = json.loads(path.read_text())
+    spec["subject_citation"] = {"journal": "Fictional Instrument Letters", "year": 1998, "volume": 12, "issue": 4}
+    path.write_text(json.dumps(spec))
+    prefix = "Fictional Instrument Letters;1998;12;4;"
+    subject = prefix + DOI
+    options = {}
+    if variant == "citation_in_prose":
+        subject = "Related work cited by this article: " + DOI
+    elif variant == "two_identifiers":
+        subject += ";10.5555/other"
+    elif variant == "concatenated_identifiers":
+        subject += "/10.5555/other"
+    elif variant == "incorrect_volume":
+        subject = subject.replace(";12;", ";13;")
+    elif variant == "different_title":
+        options["info_title"] = "An unrelated title"
+    elif variant == "no_info_title":
+        options.update(info_title=None, xmp=xml(f"<dc:title>{TITLE}</dc:title>"))
+    elif variant == "conflicting_info":
+        options["info_doi"] = "10.5555/other"
+    elif variant == "conflicting_xmp":
+        options["xmp"] = xml("<prism:doi>10.5555/other</prism:doi>")
+    elif variant == "body_only":
+        subject = ""
+    elif variant == "changed_registry":
+        spec["subject_citation"]["year"] = 1997
+        path.write_text(json.dumps(spec))
+
+    remote["body"] = pdf(subject=subject, **options)
+    first = await run()
+    assert first["status"] == expected, first
+    if expected == "complete":
+        assert first["provenance"]["article"] == {
+            "doi": DOI,
+            "doi_source": "pdf.info.subject.citation",
+            "title": TITLE,
+            "title_source": "pdf.info.title",
+        }
+        assert (
+            hashlib.sha256(Path(first["file_path"]).read_bytes()).hexdigest()
+            == hashlib.sha256(remote["body"]).hexdigest()
+        )
+    else:
+        assert "file_path" not in first and "library_receipt" not in first
+    assert await run() == first
+    assert remote["downloads"] == 1 and remote["acks"] == int(expected == "complete")
+
+
+@pytest.mark.asyncio
+async def test_malformed_citation_enrollment_precedes_dispatch(case):
+    run, remote, path = case
+    spec = json.loads(path.read_text())
+    spec["subject_citation"] = {"journal": "A citation; more", "year": 1998, "volume": 12, "issue": 4}
+    path.write_text(json.dumps(spec))
+    assert (await run())["error_code"] == "INVALID_REQUEST"
+    assert remote["downloads"] == 0

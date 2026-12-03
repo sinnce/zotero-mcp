@@ -29,12 +29,12 @@ def xml(fields, attributes="", about=""):
     )
 
 
-def pdf(*, xmp=None, info_title=TITLE, info_doi=None, compressed=None):
+def pdf(*, xmp=None, info_title=TITLE, info_doi=None, compressed=None, subject=None):
     with pymupdf.open() as doc:
         page = doc.new_page()
         page.insert_text((72, 72), f"References: {TITLE}. doi:{DOI}")
-        if info_title:
-            doc.set_metadata({"title": info_title, "keywords": DOI})
+        if info_title or subject:
+            doc.set_metadata({"title": info_title or "", "keywords": DOI, "subject": subject or ""})
         if info_doi:
             info = int(doc.xref_get_key(-1, "Info")[1].split()[0])
             doc.xref_set_key(info, "doi", pymupdf.get_pdf_str(info_doi))
@@ -114,3 +114,9 @@ def test_resource_encoded_doi_conflict():
     packet = xml('<dc:identifier rdf:resource="https://doi.org/10.9999/other"/>')
     with pytest.raises(ArticleIdentityError, match="^ARTICLE_IDENTITY_MISMATCH$"):
         verify_article(pdf(info_doi=DOI, xmp=packet), DOI, TITLE)
+
+
+def test_structured_subject_needs_independent_registration():
+    with pytest.raises(ArticleIdentityError) as error:
+        verify_article(pdf(subject=f"Fictional Instrument Letters;1998;12;4;{DOI}"), DOI, TITLE)
+    assert error.value.code == "ARTICLE_IDENTITY_UNVERIFIED"
