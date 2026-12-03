@@ -61,9 +61,10 @@ def make_mock_zotero(item_key="NEW_ITEM_KEY"):
         "creators": [],
         "extra": "",
     }
-    zot.items.return_value = []
-    zot.create_items.return_value = {
-        "successful": {"0": {"key": item_key}},
+    zot.request.headers = {}
+    zot.top.return_value = []
+    zot.create_items.side_effect = lambda items: {
+        "successful": {"0": {"key": items[0].get("key", item_key)}},
         "failed": {},
     }
     zot.children.return_value = []
@@ -394,3 +395,33 @@ class TestAcquireIngest:
         mock_bridge.download.assert_awaited_once()
         request = mock_bridge.download.call_args[0][0]
         assert request.candidate_url == resolution.best_location.url
+
+
+@pytest.mark.asyncio
+async def test_auto_ingest_preserves_download_on_quota_failure(mock_ctx, tmp_path):
+    from pyzotero.errors import RequestEntityTooLargeError
+
+    resolution = make_resolution(metadata={"title": "An arXiv paper"}, identifier_type="arxiv")
+    resolution.identifier_value = "2401.12345"
+    path = tmp_path / "article.pdf"
+    path.write_bytes(b"%PDF-synthetic")
+    zot = make_mock_zotero()
+    zot.upload_attachments.side_effect = RequestEntityTooLargeError()
+
+    with (
+        patch("zotero_mcp.tools.acquire_paper.resolve_access", new=AsyncMock(return_value=resolution)),
+        patch("zotero_mcp.tools.acquire_paper.ArtifactDownloader") as downloader,
+        patch("zotero_mcp.tools.acquire_paper._get_write_client", return_value=(zot, zot)),
+    ):
+        downloader.return_value.download = AsyncMock(return_value=make_download_result(path))
+        result = await acquire_paper("2401.12345", auto_ingest=True, ctx=mock_ctx)
+
+    assert result["status"] == "complete"
+    assert result["file_path"] == str(path)
+    ingest = result["zotero_ingest"]
+    assert ingest["status"] == "partial"
+    assert ingest["item_key"] == result["zotero_item_key"]
+    assert ingest["attachment_key"]
+    assert ingest["attachment_error"]["code"] == "ATTACHMENT_QUOTA_EXCEEDED"
+    parent = zot.create_items.call_args_list[0].args[0][0]
+    assert parent["extra"].startswith("arXiv: 2401.12345\n")
