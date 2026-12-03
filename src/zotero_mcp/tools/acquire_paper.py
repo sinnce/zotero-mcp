@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from fastmcp import Context
+
 from zotero_mcp._app import mcp
 from zotero_mcp.acquisition.async_bridge_client import AsyncBridgeClient as BridgeClient
 from zotero_mcp.acquisition.bridge_client import (
@@ -29,6 +30,7 @@ from zotero_mcp.acquisition.resolver import resolve_access
 from zotero_mcp.acquisition.types import (
     AccessLocation,
     AccessResolution,
+    IngestResult,
     PipelineError,
     ProvenanceMetadata,
 )
@@ -64,13 +66,17 @@ def _run_auto_ingest(ctx, resolution, file_path, identifier):
         read_zot, write_zot = _get_write_client(ctx)
     except Exception as exc:
         logger.warning("auto_ingest: skipping — cannot get write client: %s", exc)
-        return None
+        return PipelineError(
+            step="ingest", code="ZOTERO_WRITE_UNAVAILABLE",
+            message="Could not obtain a Zotero write client.", recoverable=True,
+        )
 
     result = ingest_paper(
         write_zot=write_zot,
         read_zot=read_zot,
         title=title,
         doi=doi,
+        arxiv_id=resolution.identifier_value if resolution.identifier_type == "arxiv" else None,
         authors=meta.get("authors"),
         journal=meta.get("journal"),
         year=meta.get("year"),
@@ -81,9 +87,20 @@ def _run_auto_ingest(ctx, resolution, file_path, identifier):
 
     if isinstance(result, PipelineError):
         logger.warning("auto_ingest: ingest failed [%s]: %s", result.code, result.message)
-        return None
+    return result
 
-    return result.item_key
+
+def _report_auto_ingest(out: dict, result: IngestResult | PipelineError | None) -> None:
+    if result is None:
+        return
+    if isinstance(result, PipelineError):
+        out["zotero_ingest"] = {"status": "failed", "error": result.to_dict()}
+        return
+    out["zotero_item_key"] = result.item_key
+    out["zotero_ingest"] = {
+        **result.to_dict(),
+        "status": "partial" if result.attachment_error else "complete",
+    }
 
 
 def _bridge_doi(identifier: str, resolution) -> str:
@@ -162,9 +179,7 @@ async def _complete_bridge_download(
             return _bridge_artifact_failure(error_code or ARTIFACT_SNAPSHOT_FAILED)
         out = _build_bridge_output(session_name, access_source, message, file_path=str(snapshot_path))
         if auto_ingest:
-            item_key = _run_auto_ingest(ctx, resolution, snapshot_path, identifier)
-            if item_key:
-                out["zotero_item_key"] = item_key
+            _report_auto_ingest(out, _run_auto_ingest(ctx, resolution, snapshot_path, identifier))
         return out
     except BaseException:
         # No result reaches the caller, so nobody else owns the copy.
@@ -283,9 +298,7 @@ async def acquire_paper(
     }
 
     if effective_auto_ingest:
-        item_key = _run_auto_ingest(ctx, resolution, download_result.file_path, identifier)
-        if item_key:
-            out["zotero_item_key"] = item_key
+        _report_auto_ingest(out, _run_auto_ingest(ctx, resolution, download_result.file_path, identifier))
 
     return out
 
@@ -386,9 +399,7 @@ def _owned_bridge_output(ctx, resolution, identifier, result, session_name, acce
     # The owner reopens and hashes the final file and the producer verifies it again before accepted ACK.
     out = _build_bridge_output(session_name, access_source, message, result.file_path)
     if auto_ingest:
-        item_key = _run_auto_ingest(ctx, resolution, result.file_path, identifier)
-        if item_key:
-            out["zotero_item_key"] = item_key
+        _report_auto_ingest(out, _run_auto_ingest(ctx, resolution, result.file_path, identifier))
     return out
 
 

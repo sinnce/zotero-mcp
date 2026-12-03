@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -117,13 +118,19 @@ class IngestResult:
     item_key: str
     attachment_key: str | None = None
     provenance: ProvenanceMetadata = field(default_factory=ProvenanceMetadata)
+    attachment_status: str = "not_requested"
+    attachment_error: PipelineError | None = None
 
     def to_dict(self) -> dict:
-        return {
+        result = {
             "item_key": self.item_key,
             "attachment_key": self.attachment_key,
             "provenance": self.provenance.to_dict(),
+            "attachment_status": self.attachment_status,
         }
+        if self.attachment_error:
+            result["attachment_error"] = self.attachment_error.to_dict()
+        return result
 
 
 @dataclass

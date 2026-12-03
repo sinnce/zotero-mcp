@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from zotero_mcp.acquisition.ingest import ingest_paper
-from zotero_mcp.acquisition.types import IngestResult
+from zotero_mcp.acquisition.types import IngestResult, PipelineError
 from zotero_mcp.tools.ingest_paper_to_zotero import ingest_paper_to_zotero
 
 
@@ -16,6 +16,7 @@ def mock_ctx():
 
 def make_mock_zotero(item_key="TEST_KEY_123", has_duplicate=False):
     zot = MagicMock()
+    zot.request.headers = {}
     zot.item_template.return_value = {
         "itemType": "journalArticle",
         "title": "",
@@ -27,14 +28,14 @@ def make_mock_zotero(item_key="TEST_KEY_123", has_duplicate=False):
         "extra": "",
     }
     if has_duplicate:
-        zot.items.return_value = [{"data": {"DOI": "10.xxx/existing", "key": "EXISTING_KEY"}}]
+        zot.top.return_value = [{"data": {"DOI": "10.xxx/existing", "key": "EXISTING_KEY"}}]
     else:
-        zot.items.return_value = []
+        zot.top.return_value = []
 
-    zot.create_items.return_value = {
-        "successful": {"0": {"key": item_key}},
-        "failed": {},
-    }
+    def create(items):
+        return {"successful": {"0": {"key": items[0].get("key", item_key)}}, "failed": {}}
+
+    zot.create_items.side_effect = create
     zot.children.return_value = []
     return zot
 
@@ -57,8 +58,8 @@ class TestIngestPaperToZotero:
     def test_uses_write_client_when_read_client_is_unavailable_for_duplicates(self, ingest_kwargs, existing_data):
         read_zot = make_mock_zotero()
         write_zot = make_mock_zotero()
-        read_zot.items.side_effect = ConnectionRefusedError("connection refused")
-        write_zot.items.return_value = [{"data": existing_data}]
+        read_zot.top.side_effect = ConnectionRefusedError("connection refused")
+        write_zot.top.return_value = [{"data": existing_data}]
 
         result = ingest_paper(
             write_zot=write_zot,
@@ -70,7 +71,7 @@ class TestIngestPaperToZotero:
         assert isinstance(result, IngestResult)
         assert result.item_key == existing_data["key"]
         write_zot.create_items.assert_not_called()
-        write_zot.attachment_both.assert_not_called()
+        write_zot.upload_attachments.assert_not_called()
 
     def test_does_not_repeat_duplicate_query_for_shared_client(self):
         zot = make_mock_zotero()
@@ -83,14 +84,14 @@ class TestIngestPaperToZotero:
         )
 
         assert isinstance(result, IngestResult)
-        assert zot.items.call_count == 1
+        assert zot.top.call_count == 1
         zot.create_items.assert_called_once()
 
-    def test_creates_item_when_both_duplicate_clients_are_unavailable(self):
+    def test_refuses_creation_when_duplicate_preflight_is_unavailable(self):
         read_zot = make_mock_zotero()
         write_zot = make_mock_zotero()
-        read_zot.items.side_effect = ConnectionRefusedError("connection refused")
-        write_zot.items.side_effect = ConnectionRefusedError("connection refused")
+        read_zot.top.side_effect = ConnectionRefusedError("connection refused")
+        write_zot.top.side_effect = ConnectionRefusedError("connection refused")
 
         result = ingest_paper(
             write_zot=write_zot,
@@ -99,10 +100,11 @@ class TestIngestPaperToZotero:
             doi="10.1234/new",
         )
 
-        assert isinstance(result, IngestResult)
-        assert read_zot.items.call_count == 1
-        assert write_zot.items.call_count == 1
-        write_zot.create_items.assert_called_once()
+        assert isinstance(result, PipelineError)
+        assert result.code == "DUPLICATE_CHECK_FAILED"
+        read_zot.top.assert_not_called()
+        write_zot.top.assert_called_once()
+        write_zot.create_items.assert_not_called()
 
     @pytest.mark.parametrize(
         ("authors", "expected_creators"),
@@ -170,6 +172,7 @@ class TestIngestPaperToZotero:
 
     def test_create_failed_returns_error_string(self, mock_ctx):
         mock_zot = make_mock_zotero()
+        mock_zot.create_items.side_effect = None
         mock_zot.create_items.return_value = {"successful": {}, "failed": {"0": "error"}}
         with patch("zotero_mcp.tools.ingest_paper_to_zotero._get_write_client", return_value=(mock_zot, mock_zot)):
             result = ingest_paper_to_zotero("Test", ctx=mock_ctx)

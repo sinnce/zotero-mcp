@@ -1,10 +1,13 @@
 from __future__ import annotations
+
 from pathlib import Path
+
+from fastmcp import Context
+
 from zotero_mcp._app import mcp
 from zotero_mcp.acquisition.ingest import ingest_paper
 from zotero_mcp.acquisition.types import PipelineError, ProvenanceMetadata
 from zotero_mcp.tools._helpers import _get_write_client
-from fastmcp import Context
 
 
 @mcp.tool()
@@ -62,12 +65,19 @@ def ingest_paper_to_zotero(
     if isinstance(result, PipelineError):
         return f"Ingest failed: [{result.code}] {result.message}"
 
-    if result.provenance and result.provenance.access_source == "duplicate_detected":
-        return f"Duplicate detected — existing item key: {result.item_key}"
-
-    lines = [f"Ingested: item key = {result.item_key}"]
-    if result.attachment_key:
-        lines.append(f"Attachment key: {result.attachment_key}")
+    if result.provenance.access_source == "duplicate_detected":
+        lines = [f"Duplicate detected — existing item key: {result.item_key}"]
     else:
-        lines.append("No attachment (no file provided or attachment failed)")
+        lines = [f"Ingested: item key = {result.item_key}"]
+    if result.attachment_error:
+        error = result.attachment_error
+        lines.append(f"Ingest partial: [{error.code}] {error.message}")
+        if result.attachment_key:
+            lines.append(f"Attachment record key: {result.attachment_key}")
+        if not (doi or arxiv_id):
+            lines.append("A new title-only ingest creates another item. Use the existing item key.")
+    elif result.attachment_status == "stored":
+        lines.append(f"Attachment key: {result.attachment_key}")
+    elif result.provenance.access_source != "duplicate_detected":
+        lines.append("No attachment requested")
     return "\n".join(lines)

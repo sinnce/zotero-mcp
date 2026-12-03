@@ -30,6 +30,7 @@ def _oa_resolution(identifier_type="doi", license_str="cc-by"):
 
 def _make_mock_zotero(item_key="TEST_KEY"):
     zot = MagicMock()
+    zot.request.headers = {}
     zot.item_template.return_value = {
         "itemType": "journalArticle",
         "title": "",
@@ -40,8 +41,11 @@ def _make_mock_zotero(item_key="TEST_KEY"):
         "creators": [],
         "extra": "",
     }
-    zot.items.return_value = []
-    zot.create_items.return_value = {"successful": {"0": {"key": item_key}}, "failed": {}}
+    zot.top.return_value = []
+    zot.create_items.side_effect = lambda items: {
+        "successful": {"0": {"key": items[0].get("key", item_key)}},
+        "failed": {},
+    }
     zot.children.return_value = []
     return zot
 

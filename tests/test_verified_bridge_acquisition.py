@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+
 from zotero_mcp.acquisition.async_bridge_client import AsyncBridgeClient
 from zotero_mcp.acquisition.bridge_client import (
     BRIDGE_RESPONSE_INVALID,
@@ -21,7 +22,7 @@ from zotero_mcp.acquisition.bridge_ownership import (
 )
 from zotero_mcp.acquisition.bridge_requests import load_or_create_request
 from zotero_mcp.acquisition.config import AcquisitionConfig, InstitutionalConfig
-from zotero_mcp.acquisition.types import AccessLocation, AccessResolution
+from zotero_mcp.acquisition.types import AccessLocation, AccessResolution, IngestResult
 
 JOB = "11111111-1111-4111-8111-111111111110"
 REQUEST = "11111111-1111-4111-8111-111111111111"
@@ -167,7 +168,7 @@ async def test_acquire_tool_recovers_exact_owned_job_before_resolver_after_lost_
     resolver = AsyncMock(return_value=AccessResolution("doi", DOI, [location], location, {"title": "Synthetic paper"}))
     monkeypatch.setattr(tool, "resolve_access", resolver)
     monkeypatch.setattr(tool, "ArtifactDownloader", Mock(side_effect=AssertionError("unexpected direct download")))
-    ingest = Mock(return_value="fixture-item")
+    ingest = Mock(return_value=IngestResult(item_key="fixture-item"))
     monkeypatch.setattr(tool, "_run_auto_ingest", ingest)
     json_module = json
     saved = {}
