@@ -35,6 +35,16 @@ Call the registered tool with the same DOI, job and session.
 
 Success returns the private owner file in `file_path`, `ack_boundary: verified_owner_pdf`, and provenance with job, request, transfer, rights reference, route, verified DOI/title, metadata sources, the owner receipt digest, byte count, and SHA-256. Verify the returned bytes against that receipt. The institutional classification records the enrolled proxy route. An article title, DOI or citation merely printed in the PDF body does not establish identity. Missing or conflicting document-level metadata returns failure. The 10 MiB limit, parser preflight and exact response URL apply even with an authenticated session.
 
+### Older PDFs with a structured publication citation
+
+For a PDF whose Info Subject contains the publisher's five-field journal citation, independently register the journal name, year, volume and issue before acquisition. Use a bibliographic source separate from the returned PDF. For example, a fictional profile can add the following field.
+
+```json
+{"subject_citation":{"journal":"Fictional Instrument Letters","year":1998,"volume":12,"issue":4}}
+```
+
+With this option the reader requires the entire Subject to equal `Fictional Instrument Letters;1998;12;4;<registered bare DOI>`, with a single DOI and four literal semicolons. The separate Info Title must match the registered title, including letter case after Unicode and whitespace normalization. Other recognized document DOI/title fields must agree. A receipt identifies this DOI source as `pdf.info.subject.citation` when it supplies the first accepted DOI. A citation in the body, keyword list or free-text Subject cannot satisfy this requirement. Omitting the option preserves the existing document-metadata rules. The enrollment digest binds the publication fields before dispatch.
+
 An exact replay reopens and rechecks stored bytes. An interrupted ACK can repeat against the original transfer. If the process loses the download response before saving it, `BRIDGE_DISPATCH_UNCERTAIN` preserves the one-attempt limit. Reconcile the original transfer with the operator. Giving the same action a fresh UUID would spend a new authorization. A staged PDF may be retained for diagnosis when its identity fails; the tool withholds a success result and ACK. Do not use those stage or object names as a document-identity or Zotero receipt.
 
 ## Optional local library receipt

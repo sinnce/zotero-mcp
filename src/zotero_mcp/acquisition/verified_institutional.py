@@ -18,7 +18,12 @@ from .bridge_client import BridgeDownloadRequest, BridgeDownloadResult
 from .bridge_ownership import MAX_PDF, BridgeOwnershipError, _child, _open, _root
 from .bridge_requests import _encode, _record, _unique_keys, bind_candidates, tool_job_identity
 from .institutional import build_ezproxy_url
-from .institutional_identity import ArticleIdentityError, require_identity_capability, verify_article
+from .institutional_identity import (
+    ArticleIdentityError,
+    require_identity_capability,
+    validate_subject_citation,
+    verify_article,
+)
 from .institutional_library import LibraryVerificationError
 from .verified_bridge import VerifiedBridgeAcquisition
 
@@ -51,12 +56,14 @@ def _load_scope(identifier, session, job_id, config):
     }
     _require(
         isinstance(spec, dict)
-        and set(spec) in (required, required | {"library"})
+        and required <= set(spec) <= required | {"library", "subject_citation"}
         and type(spec["version"]) is int
         and spec["version"] == 1,
         "INVALID_REQUEST",
     )
     _require(all(isinstance(spec[k], str) for k in required - {"version"}), "INVALID_REQUEST")
+    if "subject_citation" in spec:
+        validate_subject_citation(spec["subject_citation"])
     _require(
         isinstance(identifier, str)
         and identifier.lower() == spec["doi"]
@@ -177,7 +184,9 @@ async def acquire_verified_institutional(identifier, session_name, job_id, inges
         result = await _one_response(bridge, store, job_id, request)
         receipt = await asyncio.to_thread(store.adopt, result)
         body = await asyncio.to_thread(_read_owned, store, receipt)
-        article = await asyncio.to_thread(verify_article, body, spec["doi"], spec["title"])
+        article = await asyncio.to_thread(
+            verify_article, body, spec["doi"], spec["title"], subject_citation=spec.get("subject_citation")
+        )
         proof = {
             "scope_sha256": scope_hash,
             "job_id": job_id,

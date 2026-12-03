@@ -100,7 +100,39 @@ def _xmp(document):
     return fields
 
 
-def _inspect(body, expected_doi, expected_title):
+def validate_subject_citation(citation: dict) -> None:
+    """Check an independently enrolled publication tuple before the one allowed download."""
+    if not isinstance(citation, dict) or set(citation) != {"journal", "year", "volume", "issue"}:
+        raise ArticleIdentityError("INVALID_REQUEST")
+    journal = citation["journal"]
+    if (
+        not isinstance(journal, str)
+        or not 1 <= len(journal) <= 200
+        or not journal.isprintable()
+        or journal.strip() != journal
+        or ";" in journal
+        or re.search(r"10\.[0-9]{4,9}/", journal, re.I)
+        or type(citation["year"]) is not int
+        or not 1000 <= citation["year"] <= 9999
+        or any(type(citation[k]) is not int or not 1 <= citation[k] <= 99999 for k in ("volume", "issue"))
+    ):
+        raise ArticleIdentityError("INVALID_REQUEST")
+
+
+def _subject_doi(value: str, citation: dict) -> str:
+    # The complete Subject must be the enrolled journal/year/volume/issue, followed by
+    # one bare DOI. A citation in prose or a DOI in another field is not self-identification.
+    fields = value.split(";") if len(value) <= 1024 else []
+    if len(fields) != 5 or not re.fullmatch(r"10\.[0-9]{4,9}/[a-zA-Z0-9._():/-]{1,200}", fields[-1]):
+        raise ArticleIdentityError(_UNVERIFIED)
+    if len(re.findall(r"10\.[0-9]{4,9}/", value, re.I)) != 1:
+        raise ArticleIdentityError(_UNVERIFIED)
+    if fields[:-1] != [citation["journal"], str(citation["year"]), str(citation["volume"]), str(citation["issue"])]:
+        raise ArticleIdentityError(_MISMATCH)
+    return fields[-1].lower()
+
+
+def _inspect(body, expected_doi, expected_title, subject_citation=None):
     try:
         import pymupdf
     except ImportError:
@@ -114,6 +146,8 @@ def _inspect(body, expected_doi, expected_title):
             raise ArticleIdentityError(_INVALID)
         dois = []
         titles = []
+        subject_doi = None
+        info_title = None
         for tag, text in _xmp(document):
             if tag in _PRISM:
                 dois.append(("xmp.prism.doi", _doi(text)))
@@ -128,6 +162,11 @@ def _inspect(body, expected_doi, expected_title):
             raise ArticleIdentityError(_UNVERIFIED)
         if info_kind == "xref":
             info = int(info_ref.split()[0])
+            if subject_citation is not None:
+                kind, value = document.xref_get_key(info, "Subject")
+                if kind != "string":
+                    raise ArticleIdentityError(_UNVERIFIED)
+                subject_doi = _subject_doi(value, subject_citation)
             for key in document.xref_get_keys(info):
                 if key.lower() not in {"doi", "title"}:
                     continue
@@ -139,7 +178,17 @@ def _inspect(body, expected_doi, expected_title):
                 if key.lower() == "doi":
                     dois.append(("pdf.info.doi", _doi(value)))
                 else:
-                    titles.append(("pdf.info.title", _title(value)))
+                    title = _title(value)
+                    titles.append(("pdf.info.title", title))
+                    if key == "Title":
+                        info_title = title
+
+    if subject_citation is not None:
+        if subject_doi is None or info_title is None:
+            raise ArticleIdentityError(_UNVERIFIED)
+        if info_title != expected_title:
+            raise ArticleIdentityError(_MISMATCH)
+        dois.append(("pdf.info.subject.citation", subject_doi))
 
     if any(v != expected_doi for _, v in dois) or any(v.casefold() != expected_title.casefold() for _, v in titles):
         raise ArticleIdentityError(_MISMATCH)
@@ -175,7 +224,7 @@ def _worker():
         else:
             args = json.loads(sys.stdin.buffer.readline(16 * 1024))
             body = sys.stdin.buffer.read(MAX_PDF + 1)
-            result = _inspect(body, args["doi"], args["title"])
+            result = _inspect(body, args["doi"], args["title"], args.get("subject_citation"))
     except ArticleIdentityError as exc:
         result = {"error": exc.code}
     except (ET.ParseError, UnicodeError, zlib.error):
@@ -224,11 +273,15 @@ def require_identity_capability() -> None:
     raise ArticleIdentityError(_UNAVAILABLE)
 
 
-def verify_article(body: bytes, doi: str, title: str) -> dict:
+def verify_article(body: bytes, doi: str, title: str, *, subject_citation: dict | None = None) -> dict:
     """Require agreeing document-level DOI and title; body text and filenames are never identifier sources."""
     if not isinstance(body, bytes) or len(body) > MAX_PDF or not body.startswith(b"%PDF-"):
         raise ArticleIdentityError(_INVALID)
-    header = json.dumps({"doi": _doi(doi), "title": _title(title)}, ensure_ascii=False).encode("utf-8") + b"\n"
+    arguments = {"doi": _doi(doi), "title": _title(title)}
+    if subject_citation is not None:
+        validate_subject_citation(subject_citation)
+        arguments["subject_citation"] = subject_citation
+    header = json.dumps(arguments, ensure_ascii=False).encode("utf-8") + b"\n"
     return _run_worker(header + body)
 
 
