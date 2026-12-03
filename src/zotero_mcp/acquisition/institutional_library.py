@@ -124,7 +124,8 @@ def _pdf_children(api, parent):
                     and child.get("linkMode") in ("imported_file", "imported_url")
                 )
                 pdfs.append(child)
-    _require(len(pdfs) <= 1)
+    # Adding the first PDF must leave its complete inventory within the verification bound.
+    _require(len(pdfs) <= 1 and (pdfs or len(children) < 100))
     return pdfs
 
 
@@ -242,8 +243,10 @@ def _store(api, spec, doi, body, job_dir, root_fd, storage):
     if pinned is not None:
         _require(pinned.get("sha256") == hashlib.sha256(body).hexdigest() and pinned.get("size_bytes") == len(body))
     _require(isinstance(title, str) and title.strip() and len(title) <= 1024)
-    rows = _matches(doi, api.items("top"))
-    _require(len(rows) <= 1)
+    inventory = api.items("top")
+    rows = _matches(doi, inventory)
+    # Reserve one slot for creation before the first mutation.
+    _require(len(rows) <= 1 and (rows or len(inventory) < 100))
     if pinned is not None:
         _require(len(rows) == 1 and rows[0]["key"] == pinned.get("zotero_item_key"))
     if rows:

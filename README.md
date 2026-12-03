@@ -179,6 +179,8 @@ The ownership split is:
 
 Bridge acquisition is fail-closed. `GET /bridge/health/ready` carries bearer auth only. `POST /bridge/download` carries bearer auth plus the required derived allowed-domain list. If the caller has no bridge configuration at all (none of `ZOTERO_BRIDGE_TOKEN`, `BRIDGE_AUTH_TOKEN`, `BRIDGE_TOKEN` or `BRIDGE_SERVER_URL` set), `zotero-mcp` makes no bridge calls and uses the standard direct-download path. Once any of those is set, the bridge is the only acquisition channel: a missing, empty or malformed token (`BRIDGE_AUTH_INVALID`), a malformed `BRIDGE_SERVER_URL` (`BRIDGE_URL_INVALID`), an unreachable bridge (`BRIDGE_UNREACHABLE`), a bridge that is not ready (`CAPABILITY_UNAVAILABLE`), an invalid readiness response (`BRIDGE_HEALTH_INVALID`) and every other bridge failure stop acquisition with that `error_code`, and the direct HTTP downloader is never used.
 
+For one pre-authorized DOI, the opt-in verified mode can return a private PDF after matching the enrolled institutional route, document DOI/title, byte count and SHA-256. It can separately verify an explicitly selected local Zotero attachment. [Verified institutional acquisition](docs/verified-institutional.md)
+
 #### Recover a local durable transfer
 
 For a paired local producer with durable transfer enabled, give `acquire_paper` a stable UUID in `bridge_job_id`. Reuse that UUID and the same acquisition arguments after a disconnect. Both processes must use the same policy and have access to the paired private stores. Configure the consumer before starting the tool.

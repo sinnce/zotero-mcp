@@ -246,3 +246,14 @@ def test_no_local_authority_no_http_or_mutation(library, monkeypatch):
     with pytest.raises(LibraryVerificationError, match="ZOTERO_LOCAL_WRITE_UNAVAILABLE"):
         store_verified_pdf(spec, DOI, BODY, job)
     assert not fixture.posts
+
+
+def test_at_inventory_limit_refuses_before_parent_creation(library):
+    fixture, spec, job = library
+    alphabet = "23456789ABCDEFGHIJKLMNPQRSTUVWXYZ"
+    for i in range(100):
+        key = "AAAAAA" + alphabet[i // 32] + alphabet[i % 32]
+        fixture.records[key] = {"key": key, "itemType": "journalArticle", "title": "Unrelated work"}
+    with pytest.raises(LibraryVerificationError):
+        store_verified_pdf(spec, DOI, BODY, job)
+    assert not fixture.posts
