@@ -191,9 +191,18 @@ async def acquire_paper(
     auto_ingest: bool | None = None,
     ctx: Context | None = None,
     bridge_job_id: str | None = None,
+    verified_institutional: bool = False,
 ) -> dict:
     """Acquire a paper. A durable bridge job uses the same lowercase UUID across retries."""
     config = load_acquisition_config()
+    if verified_institutional:
+        if os.name != "posix":
+            return _bridge_failure("CAPABILITY_UNAVAILABLE", "Verified transfer requires POSIX")
+        from zotero_mcp.acquisition.verified_institutional import acquire_verified_institutional
+
+        return await acquire_verified_institutional(
+            identifier, session_name, bridge_job_id, auto_ingest is True, config, BridgeClient()
+        )
     effective_auto_ingest = config.auto_ingest if auto_ingest is None else auto_ingest
     bridge = None
     owner = None
