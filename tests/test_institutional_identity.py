@@ -203,3 +203,11 @@ def test_supervised_worker_wall_timeout():
     with pytest.raises(ArticleIdentityError, match="^ARTICLE_PDF_INVALID$"):
         identity._supervise([sys.executable, "-I", "-c", child], b"", measure=_linux_rss, timeout=0.5)
     assert time.monotonic() - started < 5
+
+
+def test_supervised_worker_receives_payload_larger_than_pipe_buffer():
+    child = "import sys, time; time.sleep(0.3); sys.stdout.write(str(len(sys.stdin.buffer.read())))"
+    started = time.monotonic()
+    out = identity._supervise([sys.executable, "-I", "-c", child], b"x" * (4 << 20), measure=_linux_rss)
+    assert out == b"4194304"
+    assert time.monotonic() - started < 5

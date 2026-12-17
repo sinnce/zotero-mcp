@@ -8,6 +8,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 import xml.etree.ElementTree as ET
@@ -279,6 +280,34 @@ def _supervise(argv, payload, *, measure, cap=_MEMORY_CAP, timeout=_WALL_TIMEOUT
         cwd="/",
         start_new_session=True,
     )
+    output = []
+
+    # Closing a pipe in the finally block can race these helpers; either error just ends the helper.
+    def feed():
+        try:
+            process.stdin.write(payload)
+            process.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    def drain():
+        try:
+            output.append(process.stdout.read())
+        except (OSError, ValueError):
+            pass
+
+    def check():
+        try:
+            footprint = measure(process.pid)
+        except Exception:
+            if process.poll() is not None:
+                return
+            raise ArticleIdentityError(_UNAVAILABLE) from None
+        if not isinstance(footprint, int) or footprint < 0:
+            raise ArticleIdentityError(_UNAVAILABLE)
+        if footprint > cap:
+            raise ArticleIdentityError(_INVALID)
+
     try:
         try:
             footprint = measure(process.pid)
@@ -289,35 +318,34 @@ def _supervise(argv, payload, *, measure, cap=_MEMORY_CAP, timeout=_WALL_TIMEOUT
         if footprint > cap:
             raise ArticleIdentityError(_INVALID)
         deadline = time.monotonic() + timeout
-        pending = payload
-        while True:
-            try:
-                stdout, _ = process.communicate(pending, timeout=interval)
-                break
-            except subprocess.TimeoutExpired:
-                pending = None
+        # Pipe I/O runs on helper threads so this thread alone measures, kills and reaps the child.
+        threads = [threading.Thread(target=feed, daemon=True), threading.Thread(target=drain, daemon=True)]
+        for thread in threads:
+            thread.start()
+        while process.poll() is None:
             if time.monotonic() >= deadline:
                 raise ArticleIdentityError(_INVALID)
-            try:
-                footprint = measure(process.pid)
-            except Exception:
-                if process.poll() is not None:
-                    continue
-                raise ArticleIdentityError(_UNAVAILABLE) from None
-            if not isinstance(footprint, int) or footprint < 0:
-                raise ArticleIdentityError(_UNAVAILABLE)
-            if footprint > cap:
-                raise ArticleIdentityError(_INVALID)
+            check()
+            time.sleep(interval)
+        for thread in threads:
+            thread.join(max(deadline - time.monotonic(), interval))
+        if any(thread.is_alive() for thread in threads) or not output:
+            raise ArticleIdentityError(_INVALID)
     finally:
         if process.returncode is None:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except OSError:
                 pass
-            process.communicate()
+            process.wait()
+        for stream in (process.stdin, process.stdout):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
     if process.returncode != 0:
         raise ArticleIdentityError(_INVALID)
-    return stdout
+    return output[0]
 
 
 def _run_worker(payload, *, check_parser=False):
