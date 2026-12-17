@@ -780,13 +780,15 @@ def _requests(lab):
 
 
 def _as_written_by_504c38c(lab, job):
-    """Remove the records 504c38c never wrote: the destination binding and the library receipt."""
-    for kind in ("destination", "library"):
+    """Remove the records 504c38c never wrote: the destination and transport bindings and the library receipt."""
+    for kind in ("destination", "transport", "library"):
         path = lab.owner / "requests" / f"{job}.institutional-{kind}.json"
         if path.exists():
             path.unlink()
     names = [n for n in _requests(lab) if n.startswith(job + ".institutional-")]
-    assert not any(n.endswith(("-destination.json", "-library.json", ".part", ".fence")) for n in names), names
+    assert not any(
+        n.endswith(("-destination.json", "-transport.json", "-library.json", ".part", ".fence")) for n in names
+    ), names
 
 
 @pytest.mark.asyncio
@@ -1199,3 +1201,50 @@ async def test_an_identity_failure_before_expiry_sends_no_cleanup(lab):
     for _ in range(2):
         assert (await lab.run())["error_code"] == "ARTICLE_IDENTITY_MISMATCH"
     assert lab.transport.calls == ["download", "fetch", "ack"]
+
+
+# A123-FIX6 ------------------------------------------------------------------------------
+
+
+def _local_mode(lab, tmp_path, monkeypatch):
+    monkeypatch.setenv("ZOTERO_BRIDGE_TRANSFER_MODE", "local")
+    monkeypatch.setenv("ZOTERO_BRIDGE_TRANSFER_PRODUCER_ROOT", str(_empty_producer(tmp_path)))
+    return LocalBridge()
+
+
+def _transport_record(lab):
+    return lab.owner / "requests" / f"{lab.spec['job_id']}.institutional-transport.json"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", [True, False], ids=["transport_bound", "bound_before_transport_records"])
+async def test_an_ssh_job_with_a_lost_verdict_is_never_replayed_over_the_local_bridge(
+    lab, tmp_path, monkeypatch, bound
+):
+    """Review delta4 P1: ssh launch, NO_PDF, the lookup reply is lost; then a local-mode replay."""
+    lab.transport.download_errors.append("NO_PDF")
+    lab.transport.lookups.append("BRIDGE_UNREACHABLE")  # _launched() loses its lookup reply
+    assert await lab.run() == {"status": "failed", "error_code": "NO_PDF"}
+    assert lab.transport.calls == ["download", "lookup"]
+    assert json.loads(_transport_record(lab).read_text()) == {"mode": "ssh"}
+    if not bound:
+        _transport_record(lab).unlink()  # a job bound before transport records: the SSH claim decides
+    local = _local_mode(lab, tmp_path, monkeypatch)
+    for ingest in (True, False):
+        result = await lab.run(ingest=ingest, bridge=local)
+        assert result == {"status": "failed", "error_code": "BRIDGE_TRANSPORT_CHANGED"}
+    assert local.calls == [] and lab.transport.calls == ["download", "lookup"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", [True, False], ids=["transport_bound", "bound_before_transport_records"])
+async def test_a_local_job_is_never_replayed_over_ssh(lab, tmp_path, monkeypatch, bound):
+    local = _local_mode(lab, tmp_path, monkeypatch)
+    assert await lab.run(bridge=local) == {"status": "failed", "error_code": "SESSION_BUSY"}
+    assert local.calls == ["download"]  # the local dispatch claim is recorded
+    assert json.loads(_transport_record(lab).read_text()) == {"mode": "local"}
+    if not bound:
+        _transport_record(lab).unlink()
+    monkeypatch.setenv("ZOTERO_BRIDGE_TRANSFER_MODE", "ssh")
+    assert await lab.run() == {"status": "failed", "error_code": "BRIDGE_TRANSPORT_CHANGED"}
+    assert lab.transport.calls == [] and local.calls == ["download"]

@@ -193,7 +193,7 @@ def _event(store, job, kind, proposed=None):
 
 
 # Create-once records whose first value wins and whose callers compare it themselves.
-_COMPARED_BY_CALLER = ("dispatch", "destination")
+_COMPARED_BY_CALLER = ("dispatch", "destination", "transport")
 
 
 def _destination(zot):
@@ -504,6 +504,25 @@ async def _drain(task):
         task.exception()  # Retrieved: the cancelled caller never sees this result.
 
 
+def _ssh_dispatch_evidence(store, request_id):
+    """An SSH claim or answer for the request, read from the owner requests directory
+    both stores share, whichever transfer mode is selected now."""
+    with store.requests_directory() as directory:
+        for kind in ("claim", "answer"):
+            with _record(directory, dispatch_record_name(request_id, kind), None, 16384) as saved:
+                if saved is not None:
+                    return True
+    return False
+
+
+def _transport_conflict(store, job, request_id, mode):
+    """Dispatch evidence of the other transport: an SSH claim or answer seen in local
+    mode, or a local dispatch claim seen in SSH mode. Either may have run the browser."""
+    if mode == "ssh":
+        return _event(store, job, "dispatch") is not None
+    return _ssh_dispatch_evidence(store, request_id)
+
+
 def _has_prior_evidence(store, job, request_id):
     """Any dispatch, claim, response, ownership or ACK record of this job or its request.
 
@@ -515,11 +534,8 @@ def _has_prior_evidence(store, job, request_id):
         for kind in ("dispatch", "response", "article", "verdict", "ack", "library", "cleanup")
     ):
         return True
-    with store.requests_directory() as directory:
-        for kind in ("claim", "answer"):
-            with _record(directory, dispatch_record_name(request_id, kind), None, 16384) as saved:
-                if saved is not None:
-                    return True
+    if _ssh_dispatch_evidence(store, request_id):
+        return True
     return bool(hasattr(store, "lookup_transfer_id") and store.lookup_transfer_id(request_id))
 
 
@@ -649,6 +665,16 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
             return {"status": "duplicate", "zotero_preflight": found}
         fresh.append(True)  # This call just checked the DOI under the same lock.
     _require(bound == dest, "ZOTERO_DESTINATION_CHANGED")
+    # The job's transport is bound too, before any dispatch: the SSH and local
+    # routes keep separate dispatch records, so a switch could run the browser
+    # again. Evidence of the other route refuses even a job bound before this
+    # record existed.
+    transport = {"mode": "ssh" if getattr(bridge, "recovers_dispatch", False) else "local"}
+    _require(
+        not await to_thread(_transport_conflict, store, job_id, request.request_id, transport["mode"]),
+        "BRIDGE_TRANSPORT_CHANGED",
+    )
+    _require(await to_thread(_event, store, job_id, "transport", transport) == transport, "BRIDGE_TRANSPORT_CHANGED")
 
     def before_dispatch():
         # A fresh DOI preflight, under the per-DOI lock, immediately before any
