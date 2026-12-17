@@ -425,7 +425,7 @@ async def _acquire_paper(ctx, config, identifier, session_name, auto_ingest, bri
     identity = None
     if bridge_job_id is not None:
         bridge = BridgeClient()
-        if not bridge.configured and os.environ.get("ZOTERO_BRIDGE_TRANSFER_MODE") != "ssh":
+        if not bridge.configured:
             return _bridge_failure(BRIDGE_NOT_CONFIGURED, "Durable jobs require a configured bridge")
         if not session_name:
             return _bridge_failure(BRIDGE_SESSION_REQUIRED, "A durable job requires a bridge session")
