@@ -12,6 +12,7 @@ import json
 import os
 import re
 import stat
+import threading
 import uuid
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
@@ -476,6 +477,31 @@ async def _identity_failed(bridge, store, job, verdict):
     return out
 
 
+async def _drain(task):
+    """Wait for ``task`` to finish, through any further cancellation of the caller."""
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            continue
+    if not task.cancelled():
+        task.exception()  # Retrieved: the cancelled caller never sees this result.
+
+
+def _has_prior_evidence(store, job, request_id):
+    """Any dispatch, claim, response, ownership or ACK record of this job or its request."""
+    if any(
+        _event(store, job, kind) is not None
+        for kind in ("dispatch", "response", "article", "verdict", "ack", "library", "cleanup")
+    ):
+        return True
+    if hasattr(store, "dispatch_record") and any(
+        store.dispatch_record(request_id, kind) is not None for kind in ("claim", "answer")
+    ):
+        return True
+    return bool(hasattr(store, "lookup_transfer_id") and store.lookup_transfer_id(request_id))
+
+
 async def acquire_verified_institutional(identifier, session_name, job_id, ingest, config, bridge, zotero=None):
     """A transfer ACK certifies the owner copy; a library receipt is a separate result.
 
@@ -495,7 +521,6 @@ async def acquire_verified_institutional(identifier, session_name, job_id, inges
             clients = None
         # No readable target library: refuse before any SSH or publisher traffic.
         _require(clients is not None, "ZOTERO_WRITE_UNAVAILABLE" if ingest else "ZOTERO_LIBRARY_UNAVAILABLE")
-        await asyncio.to_thread(require_identity_capability)
         owner = VerifiedBridgeAcquisition.from_environment(bridge)
         _require(owner.store.policy_sha256 == spec["transfer_policy_sha256"], "INSTITUTIONAL_ROUTE_UNVERIFIED")
         with ExitStack() as held:
@@ -516,7 +541,20 @@ async def acquire_verified_institutional(identifier, session_name, job_id, inges
                 )
             except LockBusy:
                 raise BridgeOwnershipError("ZOTERO_LIBRARY_BUSY") from None
-            return await _acquire(owner, spec, url, hosts, session_name, job_id, identifier, clients, ingest)
+            # The DOI lock outlives every threaded worker of this call. A cancelled
+            # caller stops waiting, but the lock is held until the running worker
+            # (preflight, dispatch, fetch or ingest) has exited; the work then stops
+            # at its next checkpoint, before any new dispatch or ingest.
+            cancelled = threading.Event()
+            work = asyncio.ensure_future(
+                _acquire(owner, spec, url, hosts, session_name, job_id, identifier, clients, ingest, cancelled)
+            )
+            try:
+                return await asyncio.shield(work)
+            except asyncio.CancelledError:
+                cancelled.set()
+                await _drain(work)
+                raise
     except (
         BridgeOwnershipError,
         ArticleIdentityError,
@@ -530,8 +568,22 @@ async def acquire_verified_institutional(identifier, session_name, job_id, inges
         return {"status": "failed", "error_code": "INSTITUTIONAL_EVIDENCE_INVALID"}
 
 
-async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, clients, ingest):
+async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, clients, ingest, cancelled):
     store, bridge = owner.store, owner.bridge
+
+    def checkpoint():
+        # After a cancelled caller: finish nothing new (no dispatch, fetch or ingest).
+        _require(not cancelled.is_set(), "CANCELLED")
+
+    capable = []
+
+    def require_capability():
+        # Only where bytes are verified or a download can start; a recorded
+        # terminal verdict replays without the parser.
+        if not capable:
+            require_identity_capability()
+            capable.append(True)
+
     direct = spec["version"] == 2
     # A profile "library" must name the actual destination; the legacy local
     # instance block (port, server ID, collection, storage root) cannot, so it is
@@ -546,17 +598,41 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
     request = BridgeDownloadRequest(spec["doi"], url, session_name, allowed_domains=hosts)
     binding = await asyncio.to_thread(bind_candidates, store, identity, [(request, job_id, "institutional", "")], None)
     request.request_id = binding["candidates"][0]["request_id"]
-    # The job's library is bound durably before its first preflight and any
-    # ingest. A replay against another library is refused, never written there.
-    bound = await asyncio.to_thread(_event, store, job_id, "destination", dest)
+    # The job's library is bound durably before any dispatch or ingest. A replay
+    # against another library is refused, never written there.
+    fresh = []
+    bound = await asyncio.to_thread(_event, store, job_id, "destination")
+    if bound is None:
+        # A job with earlier evidence but no binding (written before bindings
+        # existed) has an unknown library: refuse, never ingest, never guess.
+        _require(
+            not await asyncio.to_thread(_has_prior_evidence, store, job_id, request.request_id),
+            "ZOTERO_DESTINATION_UNKNOWN",
+        )
+        # Commit the destination only after it was read successfully: a failed
+        # read leaves the job free to bind a corrected library.
+        await asyncio.to_thread(require_capability)
+        found = await asyncio.to_thread(_preflight, clients[1], spec)
+        if found is not None:
+            return {"status": "duplicate", "zotero_preflight": found}
+        checkpoint()
+        bound = await asyncio.to_thread(_event, store, job_id, "destination", dest)
+        fresh.append(True)  # This call just checked the DOI under the same lock.
     _require(bound == dest, "ZOTERO_DESTINATION_CHANGED")
 
     def before_dispatch():
         # A fresh DOI preflight, under the per-DOI lock, immediately before any
-        # operation that can start browser work (never cached from an earlier call).
+        # operation that can start browser work (never cached from an earlier call;
+        # the binding check of this same call, under the same lock, counts).
+        checkpoint()
+        if fresh:
+            fresh.clear()
+            return
+        require_capability()
         found = _preflight(clients[1], spec)
         if found is not None:
             raise _Duplicate(found)
+        checkpoint()
 
     expected_final = spec["expected_final_url"] if direct else request.candidate_url
     try:
@@ -567,6 +643,8 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
     # A terminal negative verdict is final: a replay never re-adopts, re-reads or re-verifies.
     verdict = await asyncio.to_thread(_event, store, job_id, "verdict")
     if verdict is None:
+        checkpoint()
+        await asyncio.to_thread(require_capability)
         receipt = await asyncio.to_thread(store.adopt, result)
         body = await asyncio.to_thread(_read_owned, store, receipt)
         try:
@@ -640,6 +718,7 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
     if ingest:
         library = await asyncio.to_thread(_event, store, job_id, "library")
         if library is None:
+            checkpoint()
             library = await asyncio.to_thread(
                 _ingest, clients, spec, receipt, body, _note_lines(spec, proof), store.owner_root
             )

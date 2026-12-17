@@ -5,10 +5,12 @@ The SSH transport is an in-process stand-in; the library is the file-backed fake
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
 import sys
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -162,7 +164,7 @@ def lab(tmp_path, monkeypatch):
         return await mode.acquire_verified_institutional(
             DOI,
             "institution",
-            job,
+            change.get("job_id", job),
             ingest,
             config,
             AsyncBridgeClient(),
@@ -668,3 +670,185 @@ async def test_cleanup_runs_after_expiry_and_is_recorded_only_once_the_stage_is_
     assert await lab.run() == done
     assert await lab.run() == done
     assert lab.transport.calls.count("cleanup") == 2
+
+
+# A123-FIX2 ------------------------------------------------------------------------------
+
+
+async def _until(event):
+    for _ in range(2000):
+        if event.is_set():
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("worker never started")
+
+
+@pytest.mark.asyncio
+async def test_cancellation_keeps_the_doi_lock_until_the_preflight_worker_exits(lab, monkeypatch):
+    """Review P1: a cancelled caller must not release the DOI lock while its preflight still runs."""
+    entered, release, exited = threading.Event(), threading.Event(), threading.Event()
+    real = mode._preflight
+
+    def blocking(zot, spec):
+        entered.set()
+        assert release.wait(20)
+        try:
+            return real(zot, spec)
+        finally:
+            exited.set()
+
+    monkeypatch.setattr(mode, "_preflight", blocking)
+    first = asyncio.ensure_future(lab.run())
+    await _until(entered)
+    first.cancel()
+    await asyncio.sleep(0.05)
+    assert not first.done()  # draining its worker, still holding the DOI lock
+    other = str(uuid.uuid4())  # another job: another request ID, same DOI and library
+    assert await lab.run(job_id=other) == {"status": "failed", "error_code": "ZOTERO_LIBRARY_BUSY"}
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert exited.is_set()  # the lock outlived the worker
+    assert lab.transport.calls == []  # the cancelled job never dispatched, before or after release
+    monkeypatch.setattr(mode, "_preflight", real)
+    assert (await lab.run(job_id=other))["status"] == "complete"
+    assert lab.transport.calls == ["download", "fetch", "ack"]
+
+
+@pytest.mark.asyncio
+async def test_cancellation_keeps_the_doi_lock_until_the_ingest_worker_exits(lab, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    real = mode._ingest
+
+    def blocking(*args):
+        entered.set()
+        assert release.wait(20)
+        return real(*args)
+
+    monkeypatch.setattr(mode, "_ingest", blocking)
+    first = asyncio.ensure_future(lab.run())
+    await _until(entered)
+    first.cancel()
+    await asyncio.sleep(0.05)
+    assert await lab.run(job_id=str(uuid.uuid4())) == {"status": "failed", "error_code": "ZOTERO_LIBRARY_BUSY"}
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    stored = lab.zot.summary(DOI)
+    assert (stored["parents"], stored["pdfs"]) == (1, 1)  # the running ingest finished under the lock
+    monkeypatch.setattr(mode, "_ingest", real)
+    done = await lab.run()  # the same job resumes: verified bytes already stored, receipt recorded now
+    assert done["status"] == "complete" and lab.transport.calls == ["download", "fetch", "ack"]
+    assert lab.zot.summary(DOI)["pdfs"] == 1
+
+
+def _requests(lab):
+    return sorted(os.listdir(lab.owner / "requests"))
+
+
+def _as_written_by_504c38c(lab, job):
+    """Remove the records 504c38c never wrote: the destination binding and the library receipt."""
+    for kind in ("destination", "library"):
+        path = lab.owner / "requests" / f"{job}.institutional-{kind}.json"
+        if path.exists():
+            path.unlink()
+    names = [n for n in _requests(lab) if n.startswith(job + ".institutional-")]
+    assert not any(n.endswith(("-destination.json", "-library.json", ".part", ".fence")) for n in names), names
+
+
+@pytest.mark.asyncio
+async def test_a_job_completed_before_destination_bindings_is_refused_not_rebound(lab, tmp_path):
+    """Review P1: a 504c38c job (response, article, ACK; no destination) replayed against library B."""
+    done = await lab.run()
+    assert done["status"] == "complete"
+    job = lab.spec["job_id"]
+    _as_written_by_504c38c(lab, job)
+    assert {n.split(".institutional-")[1] for n in _requests(lab) if ".institutional-" in n} == {
+        "response.json",
+        "article.json",
+        "ack.json",
+    }
+    other = FakeZotero(tmp_path / "other-library.json")
+    other.library_id = "777777"
+    calls = list(lab.transport.calls)
+    for zotero, ingest in (((other, other), True), ((lab.zot, lab.zot), True), ((other, other), False)):
+        result = await lab.run(ingest=ingest, zotero=lambda z=zotero: z)
+        assert result == {"status": "failed", "error_code": "ZOTERO_DESTINATION_UNKNOWN"}
+    assert other.summary(DOI)["writes"] == [] and lab.transport.calls == calls
+    assert not (lab.owner / "requests" / f"{job}.institutional-destination.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_job_with_only_a_dispatch_claim_before_bindings_is_refused(lab):
+    lab.transport.download_errors.append("SESSION_BUSY")
+    assert (await lab.run())["error_code"] == "SESSION_BUSY"  # the SSH claim exists, no response
+    _as_written_by_504c38c(lab, lab.spec["job_id"])
+    assert await lab.run() == {"status": "failed", "error_code": "ZOTERO_DESTINATION_UNKNOWN"}
+    assert lab.transport.calls == ["download"]  # no lookup, no second download
+
+
+class Unreadable(FakeZotero):
+    def top(self, **kwargs):
+        raise RuntimeError("Zotero read failed")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_first_read_leaves_the_job_free_to_bind_a_corrected_library(lab, tmp_path):
+    broken = Unreadable(tmp_path / "broken.json")
+    assert await lab.run(zotero=lambda: (broken, broken)) == {
+        "status": "failed",
+        "error_code": "DUPLICATE_CHECK_FAILED",
+    }
+    assert lab.transport.calls == []
+    assert not (lab.owner / "requests" / f"{lab.spec['job_id']}.institutional-destination.json").exists()
+    corrected = FakeZotero(tmp_path / "corrected.json")
+    corrected.library_id = "777777"
+    done = await lab.run(zotero=lambda: (corrected, corrected))
+    assert done["status"] == "complete" and done["library_receipt"]["library"]["library_id"] == "777777"
+    assert corrected.summary(DOI)["pdfs"] == 1 and lab.transport.calls == ["download", "fetch", "ack"]
+
+
+@pytest.mark.asyncio
+async def test_a_recorded_identity_verdict_replays_without_the_pdf_parser(lab, monkeypatch):
+    from zotero_mcp.acquisition.institutional_identity import ArticleIdentityError
+
+    lab.transport.body = pdf(doi="10.1109/5.99999")
+    lab.transport.ack_errors.append("BRIDGE_UNREACHABLE")
+    assert (await lab.run())["ack_pending"] is True
+
+    def unavailable():
+        raise ArticleIdentityError("CAPABILITY_UNAVAILABLE")
+
+    monkeypatch.setattr(mode, "require_identity_capability", unavailable)
+    assert await lab.run() == {"status": "failed", "error_code": "ARTICLE_IDENTITY_MISMATCH"}
+    assert lab.transport.calls == ["download", "fetch", "ack", "ack"]
+    # A fresh job that would verify bytes or dispatch still needs the parser.
+    assert (await lab.run(job_id=str(uuid.uuid4())))["error_code"] == "CAPABILITY_UNAVAILABLE"
+    assert lab.transport.calls == ["download", "fetch", "ack", "ack"]
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_the_dispatch_thread_preflight_sends_no_download(lab, monkeypatch):
+    """The review's reproduction path: the preflight runs inside the SSH dispatch worker."""
+    lab.transport.download_errors.append("SESSION_BUSY")
+    assert (await lab.run())["error_code"] == "SESSION_BUSY"  # bound and claimed; no Mac row
+    entered, release = threading.Event(), threading.Event()
+    real = mode._preflight
+
+    def blocking(zot, spec):
+        entered.set()
+        assert release.wait(20)
+        return real(zot, spec)
+
+    monkeypatch.setattr(mode, "_preflight", blocking)
+    lab.transport.lookups.append({"state": "absent", "session_lock": "free"})
+    first = asyncio.ensure_future(lab.run())
+    await _until(entered)
+    assert lab.transport.calls == ["download", "lookup"]
+    first.cancel()
+    await asyncio.sleep(0.05)
+    assert await lab.run(job_id=str(uuid.uuid4())) == {"status": "failed", "error_code": "ZOTERO_LIBRARY_BUSY"}
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert lab.transport.calls == ["download", "lookup"]  # the worker stopped before dispatching
