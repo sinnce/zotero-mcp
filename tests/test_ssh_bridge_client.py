@@ -619,6 +619,43 @@ def test_a_kill_on_either_side_of_a_publish_link_is_recovered(owner, tmp_path, r
         assert len(names) == 1 and os.stat(owner / folder / names[0]).st_nlink == 1
 
 
+@pytest.mark.parametrize("fail_at", [1, 2], ids=["after_rename", "after_first_directory_sync"])
+def test_quarantine_replay_syncs_both_directories_after_an_interrupted_rename(owner, monkeypatch, fail_at):
+    store, result, _ = staged(owner)
+    store.adopt(result)
+    real_fsync, real_rename = os.fsync, os.rename
+    state = {"renamed": False, "after": 0}
+
+    def rename(*args, **kwargs):
+        real_rename(*args, **kwargs)
+        state["renamed"] = True
+
+    def failing_fsync(fd):
+        if state["renamed"]:
+            state["after"] += 1
+            if state["after"] == fail_at:
+                raise OSError("interrupted")
+        real_fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "rename", rename)
+        patch.setattr(os, "fsync", failing_fsync)
+        with pytest.raises(BridgeOwnershipError):
+            store.quarantine(result.request_id, result.transfer_id)
+    assert os.listdir(owner / "quarantine") == [result.transfer_id + ".pdf"]  # the rename happened
+    synced = []
+
+    def recording_fsync(fd):
+        synced.append(os.fstat(fd).st_ino)
+        real_fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", recording_fsync)
+        store.quarantine(result.request_id, result.transfer_id)  # the replay finds it already moved
+    assert (owner / "quarantine").stat().st_ino in synced and (owner / "objects").stat().st_ino in synced
+    assert os.listdir(owner / "objects") == []
+
+
 def test_expired_transfer_is_never_admitted(owner):
     late = lambda: datetime(2099, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=1)  # noqa: E731
     store, result, chunks = staged(owner, now=late)

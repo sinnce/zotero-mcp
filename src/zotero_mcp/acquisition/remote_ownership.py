@@ -254,9 +254,11 @@ class RemoteOwnershipStore:
                 if _at(objects, name) is not None:
                     _check(_at(held, name) is None)
                     os.rename(name, name, src_dir_fd=objects, dst_dir_fd=held)
-                    os.fsync(held)
-                    os.fsync(objects)
                 _check(_at(held, name) is not None)
+                # Every call syncs both directories: finding the object in quarantine/
+                # does not prove an interrupted rename reached the disk.
+                os.fsync(held)
+                os.fsync(objects)
 
     def lookup_transfer_id(self, request_id: str) -> str | None:
         _check(_uuid(request_id), "INVALID_REQUEST")
