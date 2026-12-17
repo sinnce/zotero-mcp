@@ -2,15 +2,19 @@ import hashlib
 import importlib
 import json
 import sqlite3
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 from test_institutional_identity import DOI, TITLE, pdf
 from test_verified_bridge_acquisition import JOB, TRANSFER, acknowledgement
 from test_verified_bridge_acquisition import store as ownership_store  # noqa: F401
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "e2e_ssh"))
+from fake_zotero import FakeZotero  # noqa: E402
 
 from zotero_mcp.acquisition.config import AcquisitionConfig, InstitutionalConfig
 
@@ -156,25 +160,36 @@ async def test_acquisition_only_reopens_without_publisher_or_zotero(case):
 
 
 @pytest.mark.asyncio
-async def test_library_failure_is_never_reported_as_success(case, monkeypatch):
+async def test_library_failure_is_never_reported_as_success(case, monkeypatch, tmp_path):
     # Download and persistence are separate: a verified, acknowledged download
     # whose library write cannot be verified fails the call with no receipt.
+    # The library is written only through ingest_paper (Linux is the only writer);
+    # the profile's legacy "library" block is accepted but no longer used.
     run, remote, path = case
     profile = json.loads(path.read_text())
     profile["library"] = {"fixture": "synthetic"}
     path.write_text(json.dumps(profile))
     library = importlib.import_module("zotero_mcp.acquisition.institutional_library")
-    monkeypatch.setattr(library, "validate_library_spec", lambda spec, title: None)
+    monkeypatch.setattr(library, "store_verified_pdf", Mock(side_effect=AssertionError("not this path")))
+    monkeypatch.setenv("ZOTERO_MCP_LOCK_DIR", str(tmp_path / "locks"))
+    zot = FakeZotero(tmp_path / "zotero.json")
+    lost = Mock(side_effect=RuntimeError("upload lost"))
+    with monkeypatch.context() as patch:
+        patch.setattr(zot, "upload_attachments", lost)
+        patch.setattr(tool, "_get_write_client", lambda ctx: (zot, zot))
+        result = await run(auto_ingest=True)
 
-    def refuse(*args):
-        raise library.LibraryVerificationError("ZOTERO_LIBRARY_UNVERIFIED")
+    assert result == {"status": "failed", "error_code": "ATTACHMENT_NOT_VERIFIED"}
+    assert remote["downloads"] == 1 and remote["acks"] == 1
 
-    monkeypatch.setattr(library, "store_verified_pdf", refuse)
-
-    result = await run(auto_ingest=True)
-
-    assert result == {"status": "failed", "error_code": "ZOTERO_LIBRARY_UNVERIFIED"}
-    assert remote["downloads"] == 1
+    # The retry reuses the acknowledged owner copy and the deterministic attachment.
+    monkeypatch.setattr(tool, "_get_write_client", lambda ctx: (zot, zot))
+    done = await run(auto_ingest=True)
+    assert done["status"] == "complete" and remote["downloads"] == remote["acks"] == 1
+    stored = zot.summary(DOI)
+    assert (stored["parents"], stored["pdfs"], stored["notes"]) == (1, 1, 1)
+    assert stored["pdf_sha256"] == [hashlib.sha256(remote["body"]).hexdigest()]
+    assert done["library_receipt"]["zotero_attachment_key"] and done["provenance"]["route"] == "ezproxy"
 
 
 @pytest.mark.asyncio

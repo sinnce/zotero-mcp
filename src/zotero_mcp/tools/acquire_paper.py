@@ -395,7 +395,13 @@ async def acquire_paper(
         from zotero_mcp.acquisition.verified_institutional import acquire_verified_institutional
 
         return await acquire_verified_institutional(
-            identifier, session_name, bridge_job_id, auto_ingest is True, config, BridgeClient()
+            identifier,
+            session_name,
+            bridge_job_id,
+            auto_ingest is True,
+            config,
+            BridgeClient(),
+            zotero=lambda: _get_write_client(ctx),
         )
     if bridge_job_id is None:
         return await _acquire_paper(ctx, config, identifier, session_name, auto_ingest, None)
@@ -419,7 +425,7 @@ async def _acquire_paper(ctx, config, identifier, session_name, auto_ingest, bri
     identity = None
     if bridge_job_id is not None:
         bridge = BridgeClient()
-        if not bridge.configured:
+        if not bridge.configured and os.environ.get("ZOTERO_BRIDGE_TRANSFER_MODE") != "ssh":
             return _bridge_failure(BRIDGE_NOT_CONFIGURED, "Durable jobs require a configured bridge")
         if not session_name:
             return _bridge_failure(BRIDGE_SESSION_REQUIRED, "A durable job requires a bridge session")

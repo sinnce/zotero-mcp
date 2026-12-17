@@ -1,4 +1,8 @@
-"""One operator-enrolled DOI through a named institutional proxy and a v2 owner store."""
+"""One operator-enrolled DOI through an institutional route and a v2 owner store.
+
+Profile v1 names an EZproxy route; profile v2 names ``publisher_direct``, where the
+publisher itself shows the institution's entitlement on an operator-listed host.
+"""
 
 from __future__ import annotations
 
@@ -7,9 +11,11 @@ import hashlib
 import json
 import os
 import re
+import stat
 import uuid
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -25,12 +31,81 @@ from .institutional_identity import (
     verify_article,
 )
 from .institutional_library import LibraryVerificationError
-from .verified_bridge import VerifiedBridgeAcquisition
+from .verified_bridge import VerifiedBridgeAcquisition, transfer_mode
 
 
 def _require(condition, code):
     if not condition:
         raise BridgeOwnershipError(code)
+
+
+_COMMON = {
+    "version",
+    "doi",
+    "title",
+    "session_name",
+    "job_id",
+    "rights_reference",
+    "expires_at",
+    "transfer_policy_sha256",
+}
+_V1 = _COMMON | {"publisher_pdf_url", "proxy_suffix"}
+_V2 = _COMMON | {"route", "entitlement_basis", "landing_url", "expected_final_url", "allowed_hosts"}
+_OPTIONAL = {"library", "subject_citation"}
+DIRECT_HOSTS_ENV = "ZOTERO_VERIFIED_INSTITUTIONAL_DIRECT_HOSTS"
+_MAX_DIRECT_ENROLLMENT = timedelta(days=7)
+
+
+def _https_path_url(value, hosts):
+    """An https URL of an allowed host in its stripped form: origin and pathname only."""
+    if not isinstance(value, str) or "?" in value or "#" in value or not bridge_policy.is_printable_ascii(value):
+        return False
+    url = urlsplit(value)
+    return (
+        url.scheme == "https"
+        and url.netloc == url.hostname
+        and url.hostname in hosts
+        and url.path.startswith("/")
+        and len(url.path) > 1
+        and not url.query
+        and not url.fragment
+        and not url.username
+        and value == "https://" + url.hostname + url.path
+        and bridge_policy.is_valid_final_url(value)
+    )
+
+
+def _direct_route(spec, config):
+    """Profile v2: the publisher shows the institution's entitlement on its own host.
+
+    Two parties must agree on every host: the enrolled profile and the operator
+    list in ZOTERO_VERIFIED_INSTITUTIONAL_DIRECT_HOSTS. Any mismatch stops before
+    any bridge, SSH or publisher call.
+    """
+    hosts = spec["allowed_hosts"]
+    operator = {h.strip() for h in os.environ.get(DIRECT_HOSTS_ENV, "").split(",") if h.strip()}
+    _require(
+        spec["route"] == "publisher_direct" and spec["entitlement_basis"] == "publisher_displayed_institution",
+        "INVALID_REQUEST",
+    )
+    _require(
+        isinstance(hosts, list)
+        and 1 <= len(hosts) <= 4
+        and len(set(hosts)) == len(hosts)
+        and all(isinstance(h, str) and bridge_policy.is_valid_domain(h) and h == h.lower() for h in hosts),
+        "INVALID_REQUEST",
+    )
+    expiry = datetime.strptime(spec["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    _require(expiry <= datetime.now(timezone.utc) + _MAX_DIRECT_ENROLLMENT, "INVALID_REQUEST")
+    _require(
+        config.institutional_access.enabled
+        and all(h in operator for h in hosts)
+        and _https_path_url(spec["landing_url"], hosts)
+        and _https_path_url(spec["expected_final_url"], hosts)
+        and not bridge_policy.destination_error(spec["doi"], spec["landing_url"], hosts),
+        "INSTITUTIONAL_ROUTE_UNVERIFIED",
+    )
+    return spec["landing_url"], list(hosts)
 
 
 def _load_scope(identifier, session, job_id, config):
@@ -42,26 +117,15 @@ def _load_scope(identifier, session, job_id, config):
         raw = os.read(fd, info.st_size + 1)
         _require(len(raw) == info.st_size, "INVALID_REQUEST")
     spec = json.loads(raw, object_pairs_hook=_unique_keys)
-    required = {
-        "version",
-        "doi",
-        "title",
-        "session_name",
-        "job_id",
-        "rights_reference",
-        "expires_at",
-        "publisher_pdf_url",
-        "proxy_suffix",
-        "transfer_policy_sha256",
-    }
     _require(
-        isinstance(spec, dict)
-        and required <= set(spec) <= required | {"library", "subject_citation"}
-        and type(spec["version"]) is int
-        and spec["version"] == 1,
+        isinstance(spec, dict) and type(spec.get("version")) is int and spec["version"] in (1, 2), "INVALID_REQUEST"
+    )
+    required = _V1 if spec["version"] == 1 else _V2
+    _require(required <= set(spec) <= required | _OPTIONAL, "INVALID_REQUEST")
+    _require(
+        all(isinstance(spec[k], str) for k in required - {"version", "allowed_hosts"}),
         "INVALID_REQUEST",
     )
-    _require(all(isinstance(spec[k], str) for k in required - {"version"}), "INVALID_REQUEST")
     if "subject_citation" in spec:
         validate_subject_citation(spec["subject_citation"])
     _require(
@@ -85,6 +149,9 @@ def _load_scope(identifier, session, job_id, config):
     )
     expiry = datetime.strptime(spec["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     _require(datetime.now(timezone.utc) < expiry, "INSTITUTIONAL_SCOPE_EXPIRED")
+    if spec["version"] == 2:
+        url, hosts = _direct_route(spec, config)
+        return spec, url, hosts
     inst = config.institutional_access
     suffix = spec["proxy_suffix"]
     publisher = urlsplit(spec["publisher_pdf_url"])
@@ -107,7 +174,8 @@ def _load_scope(identifier, session, job_id, config):
         and not bridge_policy.destination_error(spec["doi"], spec["publisher_pdf_url"], [publisher.hostname]),
         "INSTITUTIONAL_ROUTE_UNVERIFIED",
     )
-    return spec, build_ezproxy_url(spec["publisher_pdf_url"], suffix)
+    url = build_ezproxy_url(spec["publisher_pdf_url"], suffix)
+    return spec, url, [urlsplit(url).hostname]
 
 
 def _event(store, job, kind, proposed=None):
@@ -136,104 +204,293 @@ def _read_owned(store, receipt):
         return body
 
 
-async def _one_response(bridge, store, job, request):
+async def _one_response(bridge, store, job, request, expected_final_url, hosts):
     saved = await asyncio.to_thread(_event, store, job, "response")
     if saved is None:
-        # Reserve before transport. A lost reply cannot authorize a second browser download.
-        claim = {"request_id": request.request_id, "nonce": str(uuid.uuid4())}
-        winner = await asyncio.to_thread(_event, store, job, "dispatch", claim)
-        _require(winner == claim, "BRIDGE_DISPATCH_UNCERTAIN")
+        recovers = getattr(bridge, "recovers_dispatch", False)
+        if not recovers:
+            # Reserve before transport. A lost reply cannot authorize a second browser download.
+            claim = {"request_id": request.request_id, "nonce": str(uuid.uuid4())}
+            winner = await asyncio.to_thread(_event, store, job, "dispatch", claim)
+            _require(winner == claim, "BRIDGE_DISPATCH_UNCERTAIN")
+        # The SSH bridge keeps its own per-request claim: after a lost reply it
+        # asks lookup, and dispatches again only for an absent row.
         reply = await bridge.download(request)
         if reply.status == "complete":
             saved = asdict(reply)
             saved.pop("message")
         else:
-            saved = {"error_code": reply.error_code or "BRIDGE_RESPONSE_INVALID"}
+            code = reply.error_code or "BRIDGE_RESPONSE_INVALID"
+            if recovers and code in bridge.transient_codes:
+                # Nothing is known about the remote row yet: never record it as the answer.
+                raise BridgeOwnershipError(code)
+            saved = {"error_code": code}
         await asyncio.to_thread(_event, store, job, "response", saved)
     if set(saved) == {"error_code"}:
         raise BridgeOwnershipError(saved["error_code"])
     result = BridgeDownloadResult(**saved)
+    final = urlsplit(result.final_url) if isinstance(result.final_url, str) else None
     _require(
-        result.request_id == request.request_id and result.final_url == request.candidate_url,
+        result.request_id == request.request_id
+        and final is not None
+        and result.final_url == expected_final_url
+        and final.hostname in hosts,
         "INSTITUTIONAL_ROUTE_UNVERIFIED",
     )
     return result
 
 
-async def acquire_verified_institutional(identifier, session_name, job_id, ingest, config, bridge):
-    """A transfer ACK certifies the owner copy; a library receipt is a separate result."""
-    try:
-        spec, url = _load_scope(identifier, session_name, job_id, config)
-        _require(bridge.configured, "BRIDGE_NOT_CONFIGURED")
-        if ingest:
-            from .institutional_library import validate_library_spec
+class _IngestFailure(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
 
-            validate_library_spec(spec.get("library"), spec["title"])
+
+def _doi_filename(doi):
+    return re.sub(r"[^A-Za-z0-9._-]", "_", doi) + ".pdf"
+
+
+@contextmanager
+def _ingest_copy(owner_root, receipt, name, body):
+    """A private copy of the owned bytes under a deterministic name for the attachment.
+
+    It lives at ``<owner_root>/ingest/<transfer_id>/<doi>.pdf`` (never in TMPDIR),
+    so a process killed during the Zotero write leaves nothing a retry cannot find.
+    The owned object keeps a single link.
+    """
+    base = Path(owner_root) / "ingest"
+    folder = base / receipt.transfer_id
+    for directory in (base, folder):
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            pass
+        info = os.lstat(directory)
+        _require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700, "STORAGE_FAILURE")
+    path = folder / name
+    for leftover in os.listdir(folder):
+        os.unlink(folder / leftover)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(body)
+        handle.flush()
+        os.fsync(handle.fileno())
+    try:
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
+        os.rmdir(folder)
+
+
+def _ingest(clients, spec, receipt, body, note_lines, owner_root):
+    """Store the verified bytes once under the DOI's parent; Linux is the only Zotero writer."""
+    from .ingest import ensure_provenance_note, ingest_paper, single_pdf_readback
+    from .types import PipelineError, ProvenanceMetadata
+
+    read_zot, write_zot = clients
+    with _ingest_copy(owner_root, receipt, _doi_filename(spec["doi"]), body) as path:
+        result = ingest_paper(
+            write_zot,
+            read_zot,
+            title=spec["title"],
+            doi=spec["doi"],
+            file_path=path,
+            provenance=ProvenanceMetadata(
+                access_source="institutional",
+                artifact_type="pdf",
+                sha256=receipt.sha256,
+                byte_count=receipt.size_bytes,
+            ),
+            artifact_type="pdf",
+        )
+    if isinstance(result, PipelineError):
+        raise _IngestFailure(result.code)
+    if result.attachment_status != "stored" or result.attachment_error or not result.attachment_key:
+        raise _IngestFailure(result.attachment_error.code if result.attachment_error else "ATTACHMENT_NOT_VERIFIED")
+    try:
+        note = ensure_provenance_note(write_zot, result.item_key, receipt.sha256, note_lines)
+        single_pdf_readback(write_zot, result.item_key, result.attachment_key, receipt.sha256, receipt.size_bytes)
+    except Exception:
+        raise _IngestFailure("ZOTERO_LIBRARY_UNVERIFIED") from None
+    return {
+        "zotero_item_key": result.item_key,
+        "zotero_attachment_key": result.attachment_key,
+        "zotero_provenance_note_key": note,
+        "sha256": receipt.sha256,
+        "size_bytes": receipt.size_bytes,
+    }
+
+
+def _note_lines(spec, proof):
+    lines = [
+        "[Verified Institutional Provenance]",
+        f"doi: {spec['doi']}",
+        f"sha256: {proof['sha256']}",
+        f"byte_count: {proof['size_bytes']}",
+        "access_source: institutional",
+        f"route: {proof['route']}",
+        f"rights_reference: {spec['rights_reference']}",
+    ]
+    if spec["version"] == 2:
+        lines += [
+            f"entitlement_basis: {proof['entitlement_basis']}",
+            f"entitlement_evidence: {proof['entitlement_evidence']}",
+            f"final_url_host: {proof['final_url_host']}",
+            f"final_url_sha256: {proof['final_url_sha256']}",
+        ]
+    return lines + [f"article_doi_source: {proof['article']['doi_source']}"]
+
+
+def _utcnow():
+    return datetime.now(timezone.utc)
+
+
+async def _cleanup_after_expiry(bridge, store, job, receipt, expires_at):
+    """Cleanup only after the ACK is recorded and the transfer expired; named transfer only."""
+    if not hasattr(bridge, "cleanup") or await asyncio.to_thread(_event, store, job, "cleanup") is not None:
+        return
+    expiry = datetime.strptime(expires_at, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
+    if _utcnow() < expiry:
+        return
+    try:
+        reply = await bridge.cleanup(receipt.request_id, receipt.transfer_id)
+    except Exception:  # Best effort; a later replay retries.
+        return
+    if reply.get("state") in ("accepted", "expired"):
+        record = {"request_id": receipt.request_id, "transfer_id": receipt.transfer_id, "state": reply["state"]}
+        await asyncio.to_thread(_event, store, job, "cleanup", record)
+
+
+async def acquire_verified_institutional(identifier, session_name, job_id, ingest, config, bridge, zotero=None):
+    """A transfer ACK certifies the owner copy; a library receipt is a separate result.
+
+    ``zotero`` returns the ``(read, write)`` Zotero clients. With ``ingest`` the
+    DOI is checked in Zotero before any dispatch and held under one lock until
+    the verified PDF is stored and read back.
+    """
+    try:
+        spec, url, hosts = _load_scope(identifier, session_name, job_id, config)
+        _require(transfer_mode() == "ssh" or bridge.configured, "BRIDGE_NOT_CONFIGURED")
+        clients = None
+        if ingest:
+            try:
+                clients = zotero() if zotero is not None else None
+            except Exception:
+                clients = None
+            _require(clients is not None, "ZOTERO_WRITE_UNAVAILABLE")
         await asyncio.to_thread(require_identity_capability)
         owner = VerifiedBridgeAcquisition.from_environment(bridge)
-        store = owner.store
-        _require(store.policy_sha256 == spec["transfer_policy_sha256"], "INSTITUTIONAL_ROUTE_UNVERIFIED")
-        identity = tool_job_identity(store, job_id, identifier, session_name, None, False)
-        scope_hash = hashlib.sha256(_encode(spec)).hexdigest()
-        identity["input_sha256"] = hashlib.sha256(_encode(["verified_institutional_v1", scope_hash])).hexdigest()
-        request = BridgeDownloadRequest(spec["doi"], url, session_name, allowed_domains=[urlsplit(url).hostname])
-        binding = await asyncio.to_thread(
-            bind_candidates, store, identity, [(request, job_id, "institutional", "")], None
-        )
-        request.request_id = binding["candidates"][0]["request_id"]
-        result = await _one_response(bridge, store, job_id, request)
-        receipt = await asyncio.to_thread(store.adopt, result)
-        body = await asyncio.to_thread(_read_owned, store, receipt)
-        article = await asyncio.to_thread(
-            verify_article, body, spec["doi"], spec["title"], subject_citation=spec.get("subject_citation")
-        )
-        proof = {
-            "scope_sha256": scope_hash,
-            "job_id": job_id,
-            "doi": spec["doi"],
-            "article": article,
-            "access_source": "institutional",
-            "route": "ezproxy",
-            "rights_reference": spec["rights_reference"],
-            "request_id": receipt.request_id,
-            "transfer_id": receipt.transfer_id,
-            "sha256": receipt.sha256,
-            "size_bytes": receipt.size_bytes,
-            "content_type": result.content_type,
-            "owner_receipt_sha256": receipt.receipt_sha256,
-        }
-        await asyncio.to_thread(_event, store, job_id, "article", proof)
-        ack_binding = {"request_id": receipt.request_id, "transfer_id": receipt.transfer_id, "outcome": "accepted"}
-        prior = await asyncio.to_thread(_event, store, job_id, "ack")
-        if prior is None:
-            ack = await bridge.ack(receipt.request_id, receipt.transfer_id, "accepted")
-            _require(
-                ack.status == "acknowledged"
-                and ack.request_id == receipt.request_id
-                and ack.transfer_id == receipt.transfer_id
-                and ack.outcome == "accepted",
-                ack.error_code or "BRIDGE_RESPONSE_INVALID",
-            )
-            await asyncio.to_thread(_event, store, job_id, "ack", ack_binding)
-        else:
-            _require(prior == ack_binding, "STORAGE_FAILURE")
-        out = {
-            "status": "complete",
-            "file_path": str(receipt.object_path),
-            "provenance": proof,
-            "ack_boundary": "verified_owner_pdf",
-        }
-        if ingest:
-            from .institutional_library import store_verified_pdf
+        _require(owner.store.policy_sha256 == spec["transfer_policy_sha256"], "INSTITUTIONAL_ROUTE_UNVERIFIED")
+        with ExitStack() as held:
+            if clients is not None:
+                from .ingest import LockBusy, exclusive_lock
 
-            # The library serializes by destination and DOI under this private owner root.
-            library = await asyncio.to_thread(
-                store_verified_pdf, spec["library"] | {"title": spec["title"]}, spec["doi"], body, store.owner_root
-            )
-            out["library_receipt"] = library
-        return out
-    except (BridgeOwnershipError, ArticleIdentityError, LibraryVerificationError) as exc:
+                zot = clients[1]
+                try:
+                    held.enter_context(
+                        exclusive_lock(
+                            [
+                                "verified-institutional-doi",
+                                str(getattr(zot, "endpoint", "")),
+                                str(getattr(zot, "library_type", "")),
+                                str(getattr(zot, "library_id", "")),
+                                spec["doi"],
+                            ]
+                        )
+                    )
+                except LockBusy:
+                    raise BridgeOwnershipError("ZOTERO_LIBRARY_BUSY") from None
+            return await _acquire(owner, spec, url, hosts, session_name, job_id, identifier, clients)
+    except (BridgeOwnershipError, ArticleIdentityError, LibraryVerificationError, _IngestFailure) as exc:
         return {"status": "failed", "error_code": exc.code}
     except (OSError, ValueError, TypeError, RecursionError):
         # Never echo a publisher response, filesystem path, API key or operator profile.
         return {"status": "failed", "error_code": "INSTITUTIONAL_EVIDENCE_INVALID"}
+
+
+async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, clients):
+    store, bridge = owner.store, owner.bridge
+    direct = spec["version"] == 2
+    identity = tool_job_identity(store, job_id, identifier, session_name, None, False)
+    scope_hash = hashlib.sha256(_encode(spec)).hexdigest()
+    label = "verified_institutional_v2" if direct else "verified_institutional_v1"
+    identity["input_sha256"] = hashlib.sha256(_encode([label, scope_hash])).hexdigest()
+    request = BridgeDownloadRequest(spec["doi"], url, session_name, allowed_domains=hosts)
+    binding = await asyncio.to_thread(bind_candidates, store, identity, [(request, job_id, "institutional", "")], None)
+    request.request_id = binding["candidates"][0]["request_id"]
+    if clients is not None:
+        started = (
+            await asyncio.to_thread(_event, store, job_id, "response") is not None
+            or await asyncio.to_thread(_event, store, job_id, "dispatch") is not None
+            or (hasattr(store, "has_dispatched") and await asyncio.to_thread(store.has_dispatched, request.request_id))
+        )
+        if not started:
+            from .ingest import verified_pdf_preflight
+
+            try:
+                found = await asyncio.to_thread(verified_pdf_preflight, clients[1], spec["doi"])
+            except Exception:
+                raise _IngestFailure("DUPLICATE_CHECK_FAILED") from None
+            if found is not None:
+                # Already stored once: no browser, SSH or publisher request.
+                return {"status": "duplicate", "zotero_preflight": found}
+    expected_final = spec["expected_final_url"] if direct else request.candidate_url
+    result = await _one_response(bridge, store, job_id, request, expected_final, hosts)
+    receipt = await asyncio.to_thread(store.adopt, result)
+    body = await asyncio.to_thread(_read_owned, store, receipt)
+    article = await asyncio.to_thread(
+        verify_article, body, spec["doi"], spec["title"], subject_citation=spec.get("subject_citation")
+    )
+    proof = {
+        "scope_sha256": scope_hash,
+        "job_id": job_id,
+        "doi": spec["doi"],
+        "article": article,
+        "access_source": "institutional",
+        "route": "publisher_direct" if direct else "ezproxy",
+        "rights_reference": spec["rights_reference"],
+        "request_id": receipt.request_id,
+        "transfer_id": receipt.transfer_id,
+        "sha256": receipt.sha256,
+        "size_bytes": receipt.size_bytes,
+        "content_type": result.content_type,
+        "owner_receipt_sha256": receipt.receipt_sha256,
+    }
+    if direct:
+        # The URL itself is not provenance: it can carry session or proxy state.
+        proof |= {
+            "entitlement_basis": spec["entitlement_basis"],
+            "entitlement_evidence": "enrolled_assertion",
+            "enrollment_sha256": scope_hash,
+            "allowed_hosts": list(hosts),
+            "final_url_host": urlsplit(result.final_url).hostname,
+            "final_url_sha256": hashlib.sha256(result.final_url.encode()).hexdigest(),
+            "session_name": session_name,
+        }
+    await asyncio.to_thread(_event, store, job_id, "article", proof)
+    ack_binding = {"request_id": receipt.request_id, "transfer_id": receipt.transfer_id, "outcome": "accepted"}
+    prior = await asyncio.to_thread(_event, store, job_id, "ack")
+    if prior is None:
+        ack = await bridge.ack(receipt.request_id, receipt.transfer_id, "accepted")
+        _require(
+            ack.status == "acknowledged"
+            and ack.request_id == receipt.request_id
+            and ack.transfer_id == receipt.transfer_id
+            and ack.outcome == "accepted",
+            ack.error_code or "BRIDGE_RESPONSE_INVALID",
+        )
+        await asyncio.to_thread(_event, store, job_id, "ack", ack_binding)
+    else:
+        _require(prior == ack_binding, "STORAGE_FAILURE")
+    await _cleanup_after_expiry(bridge, store, job_id, receipt, result.expires_at)
+    out = {
+        "status": "complete",
+        "file_path": str(receipt.object_path),
+        "provenance": proof,
+        "ack_boundary": "verified_owner_pdf",
+    }
+    if clients is not None:
+        out["library_receipt"] = await asyncio.to_thread(
+            _ingest, clients, spec, receipt, body, _note_lines(spec, proof), store.owner_root
+        )
+    return out
