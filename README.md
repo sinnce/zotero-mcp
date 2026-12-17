@@ -783,7 +783,7 @@ Recommended follow-up files for keeping the setup self-consistent:
 - **Semantic Scholar resolver** (`s2_enabled`): Queries the S2 Graph API for open-access PDFs after Unpaywall. Supports optional API key for higher rate limits.
 - **PMC OA resolver** (`pmc_enabled`): Two-step lookup via NCBI ID Converter then PMC OA API. Finds PDFs for PubMed Central open-access articles.
 - **VLM OCR fallback** (`ocr_fallback`): Uses marker-pdf with an OpenRouter-hosted vision model to extract text from scanned PDFs. Pure Python, no system binaries like Tesseract needed.
-- **Auto-ingest** (`auto_ingest`): When enabled, `acquire_paper` automatically ingests the downloaded paper into your Zotero library and returns the item key.
+- **Auto-ingest** (`auto_ingest`): When enabled, `acquire_paper` automatically ingests the downloaded paper into your Zotero library and returns the item key. Download and Zotero persistence are reported separately: `download_status` is the download outcome and `zotero_ingest.status` is `complete`, `partial` (item written, attachment not verified), `failed` or `skipped` (no title in the resolved metadata). The overall `status` is `complete` only when the ingest stored and verified the attachment; otherwise it is `partial` and `file_path` still points to the downloaded copy.
 - **Browser bridge**: `acquire_paper` accepts a `session_name` parameter to route institutional downloads through the deep-research bridge server (see "Institutional / Browser-Bridge Acquisition" above).
 
 ### Using this fork instead of the stable installed MCP

@@ -181,17 +181,38 @@ def _run_auto_ingest(ctx, resolution, file_path, identifier, provenance: Provena
     return result
 
 
+INGEST_METADATA_MISSING = "INGEST_METADATA_MISSING"
+
+
 def _report_auto_ingest(out: dict, result: IngestResult | PipelineError | None) -> None:
+    """Report Zotero persistence separately from the download.
+
+    The download outcome stays in ``download_status``. The overall ``status``
+    is ``complete`` only when the requested ingest stored and verified the
+    attachment; any other ingest outcome makes it ``partial``.
+    """
     if result is None:
-        return
-    if isinstance(result, PipelineError):
+        # Ingest was requested but could not start (no title in the metadata).
+        out["zotero_ingest"] = {
+            "status": "skipped",
+            "error": PipelineError(
+                step="ingest",
+                code=INGEST_METADATA_MISSING,
+                message="Resolved metadata has no title; nothing was written to Zotero.",
+                recoverable=False,
+            ).to_dict(),
+        }
+    elif isinstance(result, PipelineError):
         out["zotero_ingest"] = {"status": "failed", "error": result.to_dict()}
-        return
-    out["zotero_item_key"] = result.item_key
-    out["zotero_ingest"] = {
-        **result.to_dict(),
-        "status": "partial" if result.attachment_error else "complete",
-    }
+    else:
+        out["zotero_item_key"] = result.item_key
+        stored = result.attachment_status == "stored" and not result.attachment_error
+        out["zotero_ingest"] = {
+            **result.to_dict(),
+            "status": "complete" if stored else "partial",
+        }
+    if out["zotero_ingest"]["status"] != "complete":
+        out["status"] = "partial"
 
 
 def _bridge_doi(identifier: str, resolution) -> str:
@@ -287,6 +308,7 @@ async def _complete_bridge_download(
 def _build_bridge_output(provenance: ProvenanceMetadata, message: str, file_path: str) -> dict:
     return {
         "status": "complete",
+        "download_status": "complete",
         "file_path": file_path,
         "provenance": _provenance_dict(provenance),
         "message": message,
@@ -413,6 +435,7 @@ async def acquire_paper(
 
     out = {
         "status": "complete",
+        "download_status": "complete",
         "file_path": str(download_result.file_path),
         "provenance": _provenance_dict(prov),
         "message": "Downloaded via HTTP",

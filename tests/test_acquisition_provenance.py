@@ -401,7 +401,9 @@ class TestAcquireHttpProvenance:
             patch(f"{ACQ}.load_acquisition_config", return_value=AcquisitionConfig()),
             patch(f"{ACQ}.ArtifactDownloader", dl_cls),
             patch(f"{ACQ}._get_write_client", return_value=(MagicMock(), MagicMock())),
-            patch(f"{ACQ}.ingest_paper", return_value=IngestResult(item_key="K1")) as mock_ingest,
+            patch(
+                f"{ACQ}.ingest_paper", return_value=IngestResult(item_key="K1", attachment_status="stored")
+            ) as mock_ingest,
         ):
             out = await acquire_paper(DOI, auto_ingest=True, ctx=MagicMock())
 
@@ -616,7 +618,9 @@ class TestBridgeRouteProvenance:
             patch(f"{ACQ}.resolve_access", new=AsyncMock(return_value=res)),
             patch(f"{ACQ}.BridgeClient", cls),
             patch(f"{ACQ}._get_write_client", return_value=(MagicMock(), MagicMock())),
-            patch(f"{ACQ}.ingest_paper", return_value=IngestResult(item_key="BR1")) as mock_ingest,
+            patch(
+                f"{ACQ}.ingest_paper", return_value=IngestResult(item_key="BR1", attachment_status="stored")
+            ) as mock_ingest,
         ):
             out = await acquire_paper(DOI, session_name="libproxy-test", auto_ingest=True, ctx=MagicMock())
 

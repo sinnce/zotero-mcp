@@ -206,7 +206,7 @@ async def test_auto_ingest_returns_the_ingested_caller_owned_copy(bridge_artifac
 
     def _ingest(**kwargs):
         ingested["path"] = kwargs["file_path"]
-        return IngestResult(item_key="INGESTED")
+        return IngestResult(item_key="INGESTED", attachment_status="stored")
 
     result, ingest, downloader_class = await _acquire_with_ingest(bridge_result, _ingest)
 
@@ -233,7 +233,11 @@ async def test_auto_ingest_failure_still_returns_caller_owned_copy(bridge_artifa
         bridge_result, lambda **_kwargs: PipelineError(step="ingest", code="INGEST_FAILED", message="write failed")
     )
 
-    assert result["status"] == "complete"
+    # The verified download is still returned, but the failed ingest keeps the
+    # overall outcome from being reported as success.
+    assert result["status"] == "partial"
+    assert result["download_status"] == "complete"
+    assert result["zotero_ingest"]["status"] == "failed"
     assert "zotero_item_key" not in result
     _assert_caller_owned_verified_copy(Path(result["file_path"]), bridge_result, caller_root)
     ingest.assert_called_once()

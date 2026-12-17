@@ -354,7 +354,7 @@ async def _acquire(resolution, config, bridge_result, auto_ingest=True, ingest_s
         patch("zotero_mcp.tools.acquire_paper._get_write_client", return_value=(zot, zot)),
         patch(
             "zotero_mcp.tools.acquire_paper.ingest_paper",
-            return_value=IngestResult(item_key="INGESTED"),
+            return_value=IngestResult(item_key="INGESTED", attachment_status="stored"),
             side_effect=ingest_side_effect,
         ) as ingest,
     ):
@@ -377,7 +377,7 @@ async def test_acquire_ingests_verified_bridge_artifact(bridge_artifact, make_re
     def _ingest(**kwargs):
         ingested["path"] = kwargs["file_path"]
         ingested["bytes"] = kwargs["file_path"].read_bytes()
-        return IngestResult(item_key="INGESTED")
+        return IngestResult(item_key="INGESTED", attachment_status="stored")
 
     result, ingest, downloader_class, _ = await _acquire(
         make_resolution(), config, bridge_result, ingest_side_effect=_ingest
@@ -439,7 +439,7 @@ async def test_acquire_ingests_verified_bytes_despite_post_verification_replacem
         replace(bridge_result.file_path)
         assert Path(bridge_result.file_path).read_bytes() != CONTENT
         ingested["bytes"] = kwargs["file_path"].read_bytes()
-        return IngestResult(item_key="INGESTED")
+        return IngestResult(item_key="INGESTED", attachment_status="stored")
 
     result, ingest, _, _ = await _acquire(make_resolution(), config, bridge_result, ingest_side_effect=_ingest)
 

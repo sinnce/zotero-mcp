@@ -169,7 +169,7 @@ async def test_acquire_tool_recovers_exact_owned_job_before_resolver_after_lost_
     resolver = AsyncMock(return_value=AccessResolution("doi", DOI, [location], location, {"title": "Synthetic paper"}))
     monkeypatch.setattr(tool, "resolve_access", resolver)
     monkeypatch.setattr(tool, "ArtifactDownloader", Mock(side_effect=AssertionError("unexpected direct download")))
-    ingest = Mock(return_value=IngestResult(item_key="fixture-item"))
+    ingest = Mock(return_value=IngestResult(item_key="fixture-item", attachment_status="stored"))
     monkeypatch.setattr(tool, "_run_auto_ingest", ingest)
     json_module = json
     saved = {}
