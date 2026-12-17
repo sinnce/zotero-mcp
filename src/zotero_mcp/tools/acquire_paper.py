@@ -443,6 +443,15 @@ async def _acquire_paper(ctx, config, identifier, session_name, auto_ingest, bri
     owner = None
     identity = None
     if bridge_job_id is not None:
+        # SSH transfer serves only the enrolled verified-institutional path (no
+        # operator host gate, DOI preflight or identity check here): refuse before
+        # any bridge, owner-store or SSH work, whatever bridge variables are set.
+        # Read directly: the transfer modules need fcntl. Another unknown mode is
+        # refused by VerifiedBridgeAcquisition.from_environment below.
+        if os.environ.get("ZOTERO_BRIDGE_TRANSFER_MODE") == "ssh":
+            return _bridge_failure(
+                "SSH_ROUTE_INSTITUTIONAL_ONLY", "SSH transfer serves only verified institutional jobs"
+            )
         bridge = BridgeClient()
         if not bridge.configured:
             return _bridge_failure(BRIDGE_NOT_CONFIGURED, "Durable jobs require a configured bridge")

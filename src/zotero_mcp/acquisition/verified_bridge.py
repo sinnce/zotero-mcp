@@ -16,6 +16,9 @@ from .bridge_client import (
 from .bridge_ownership import BridgeOwnershipError, BridgeOwnershipStore, OwnedReceipt
 from .bridge_requests import acquisition_binding, load_or_create_request
 
+# SSH transfer mode serves only the enrolled verified-institutional path.
+SSH_ROUTE_INSTITUTIONAL_ONLY = "SSH_ROUTE_INSTITUTIONAL_ONLY"
+
 
 def transfer_mode() -> str:
     """``local`` (same-host producer, HTTP bridge) or ``ssh`` (Mac producer over SSH)."""
@@ -31,10 +34,14 @@ class VerifiedBridgeAcquisition:
         self.store = store
 
     @classmethod
-    def from_environment(cls, bridge: AsyncBridgeClient) -> VerifiedBridgeAcquisition:
+    def from_environment(cls, bridge: AsyncBridgeClient, *, allow_ssh: bool = False) -> VerifiedBridgeAcquisition:
         # Invoked only for an explicitly requested durable bridge job.
         mode = transfer_mode()
         if mode == "ssh":
+            # Only the enrolled verified-institutional path opts in: the generic
+            # durable path has no operator host gate, DOI preflight or identity check.
+            if not allow_ssh:
+                raise BridgeOwnershipError(SSH_ROUTE_INSTITUTIONAL_ONLY)
             # The producer runs on another host: no local producer root, and the
             # bridge is the SSH transport, never the local HTTP client.
             from .remote_ownership import RemoteOwnershipStore

@@ -528,7 +528,7 @@ async def acquire_verified_institutional(identifier, session_name, job_id, inges
             clients = None
         # No readable target library: refuse before any SSH or publisher traffic.
         _require(clients is not None, "ZOTERO_WRITE_UNAVAILABLE" if ingest else "ZOTERO_LIBRARY_UNAVAILABLE")
-        owner = VerifiedBridgeAcquisition.from_environment(bridge)
+        owner = VerifiedBridgeAcquisition.from_environment(bridge, allow_ssh=True)
         _require(owner.store.policy_sha256 == spec["transfer_policy_sha256"], "INSTITUTIONAL_ROUTE_UNVERIFIED")
         with ExitStack() as held:
             from .ingest import LockBusy, exclusive_lock

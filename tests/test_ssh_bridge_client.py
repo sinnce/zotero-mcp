@@ -708,7 +708,10 @@ async def test_transfer_mode_ssh_builds_remote_store_and_acknowledges_with_proof
         monkeypatch.setenv("ZOTERO_BRIDGE_TRANSFER_" + key, value)
     monkeypatch.delenv("ZOTERO_BRIDGE_TRANSFER_PRODUCER_ROOT", raising=False)
 
-    acquisition = VerifiedBridgeAcquisition.from_environment(AsyncBridgeClient())
+    with pytest.raises(BridgeOwnershipError) as refused:  # the generic durable path never gets SSH
+        VerifiedBridgeAcquisition.from_environment(AsyncBridgeClient())
+    assert refused.value.code == "SSH_ROUTE_INSTITUTIONAL_ONLY" and transport.calls == []
+    acquisition = VerifiedBridgeAcquisition.from_environment(AsyncBridgeClient(), allow_ssh=True)
     assert isinstance(acquisition.bridge, SshBridge) and isinstance(acquisition.store, RemoteOwnershipStore)
     job = str(uuid.uuid4())
     first = await acquisition.acquire(job, request())
@@ -717,6 +720,37 @@ async def test_transfer_mode_ssh_builds_remote_store_and_acknowledges_with_proof
     assert again.file_path == first.file_path and transport.calls == ["download"]
     assert len(acks) == 2 and acks[0] == acks[1]
     assert acks[0] == acquisition.store.proof(first.request_id, first.transfer_id)
+
+
+@pytest.mark.asyncio
+async def test_the_generic_durable_tool_path_refuses_ssh_mode_with_bridge_variables_set(owner, tmp_path, monkeypatch):
+    """Security review F1: ssh mode plus a legacy HTTP-bridge variable must not reach SshBridge."""
+    from unittest.mock import AsyncMock
+
+    from zotero_mcp.tools import acquire_paper as tool
+
+    started = []
+    monkeypatch.setattr(SshTransport, "from_environment", classmethod(lambda cls: started.append("transport")))
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: started.append("popen"))
+    resolve = AsyncMock()
+    monkeypatch.setattr(tool, "resolve_access", resolve)
+    for key, value in {
+        "MODE": "ssh",
+        "OWNER_ROOT": str(owner),
+        "PROFILE_ID": "pkb-mac",
+        "OWNER_STORE_ID": "linux-owner",
+        "POLICY_SHA256": POLICY,
+    }.items():
+        monkeypatch.setenv("ZOTERO_BRIDGE_TRANSFER_" + key, value)
+    monkeypatch.setenv("BRIDGE_SERVER_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("ZOTERO_MCP_LOCK_DIR", str(tmp_path / "locks"))
+    before = sorted(p.relative_to(owner) for p in owner.rglob("*"))
+    out = await tool.acquire_paper(
+        "10.1109/5.58356", session_name="institution", auto_ingest=True, bridge_job_id=str(uuid.uuid4())
+    )
+    assert out["status"] == "failed" and out["error_code"] == "SSH_ROUTE_INSTITUTIONAL_ONLY"
+    assert started == [] and not resolve.called
+    assert sorted(p.relative_to(owner) for p in owner.rglob("*")) == before  # no owner-store writes
 
 
 @pytest.mark.parametrize("mode", ["SSH", "http", "remote"])
