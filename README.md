@@ -131,7 +131,7 @@ To enable Docling OCR fallback for `extract_paper_content`, set `OPENROUTER_API_
 
 If you only need basic library access (search, read, annotate, write), the default install with no extras is all you need.
 
-PDF acquisition needs the `pdf` extra. Every acquired PDF is parsed in a separate, time- and memory-limited process and must load every page without repair. Without PyMuPDF, acquisition fails closed with `PDF_VALIDATOR_UNAVAILABLE`; `ensure_zotero_runtime` reports this as `capabilities.pdf_validation: false`. PyMuPDF is AGPL-licensed, so it stays an optional extra:
+PDF acquisition needs the `pdf` extra. Every acquired PDF is parsed in a separate, time- and memory-limited process; every page and its content streams must load without repair or structural errors. Without PyMuPDF, acquisition fails closed with `PDF_VALIDATOR_UNAVAILABLE`; `ensure_zotero_runtime` reports this as `capabilities.pdf_validation: false`. PyMuPDF is AGPL-licensed, so it stays an optional extra:
 
 ```bash
 uv tool install "zotero-mcp-server[pdf]"
@@ -186,6 +186,15 @@ The ownership split is:
 Bridge acquisition is fail-closed. `GET /bridge/health/ready` carries bearer auth only. `POST /bridge/download` carries bearer auth plus the required derived allowed-domain list. If the caller has no bridge configuration at all (none of `ZOTERO_BRIDGE_TOKEN`, `BRIDGE_AUTH_TOKEN`, `BRIDGE_TOKEN` or `BRIDGE_SERVER_URL` set), `zotero-mcp` makes no bridge calls and uses the standard direct-download path. Once any of those is set, the bridge is the only acquisition channel: a missing, empty or malformed token (`BRIDGE_AUTH_INVALID`), a malformed `BRIDGE_SERVER_URL` (`BRIDGE_URL_INVALID`), an unreachable bridge (`BRIDGE_UNREACHABLE`), a bridge that is not ready (`CAPABILITY_UNAVAILABLE`), an invalid readiness response (`BRIDGE_HEALTH_INVALID`) and every other bridge failure stop acquisition with that `error_code`, and the direct HTTP downloader is never used.
 
 On the v2 qualification branch, the opt-in verified mode returns a private PDF after matching the enrolled route, document DOI/title, byte count and SHA-256. The published main branch retains its existing acquisition default. The v2 producer and consumer need access to the same local transfer files. Running the producer on a Mac does not transfer those files to a separate Linux host. Zotero storage requires a separate explicit request and attachment readback. [Verified institutional acquisition](docs/verified-institutional.md)
+
+#### Local runtime recovery
+
+`ensure_zotero_runtime` only reports by default. With `start_if_down=true` it starts a local service only when its probed port refuses connections and the launch is shown to serve that exact endpoint:
+
+- Zotero: `xvfb-run` with the profile named by `ZOTERO_REAL_PROFILE`, whose `prefs.js` port (default 23119) must equal the probed port. Workstation helper scripts are never run.
+- Bridge: a `bridge-server` systemd user unit whose `Environment=` declares both `BRIDGE_HOST` and `BRIDGE_PORT` equal to the configured `BRIDGE_SERVER_URL` (no `EnvironmentFile=`); otherwise, when no unit exists, `bun run lib/bridge-server.ts` with those values set.
+
+Anything else returns `ENDPOINT_UNVERIFIED` with a `remedy`; start the service yourself in that case.
 
 #### Recover a local durable transfer
 

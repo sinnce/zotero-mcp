@@ -21,7 +21,6 @@ from zotero_mcp.acquisition.pdf_validation import pdf_validator_available
 # Workstation layout defaults, relative to the current user's home. The real
 # Zotero profile directory is machine-specific, so the xvfb fallback uses it
 # only when ZOTERO_REAL_PROFILE names it.
-ZOTERO_SERVICES_HELPER = Path.home() / ".local" / "bin" / "zotero-services-tmux"
 ZOTERO_BINARY = Path.home() / ".local" / "opt" / "zotero" / "zotero"
 ZOTERO_REAL_PROFILE = Path(os.environ["ZOTERO_REAL_PROFILE"]) if os.environ.get("ZOTERO_REAL_PROFILE") else None
 BRIDGE_REPO = Path.home() / "zotero" / "packages" / "opencode-deep-research"
@@ -37,9 +36,7 @@ _ZOTERO_DEFAULT_PORT = 23119
 _ZOTERO_PORT_PREF = re.compile(
     r'^\s*user_pref\(\s*"extensions\.zotero\.httpServer\.port"\s*,\s*([0-9]{1,5})\s*\)\s*;', re.M
 )
-# The bridge server's own defaults (opencode-deep-research lib/bridge-server.ts).
-_BRIDGE_DEFAULT_PORT = 9870
-_BRIDGE_DEFAULT_HOST = "127.0.0.1"
+_BRIDGE_IPV4_HOST = "127.0.0.1"
 # Recovery declined: the launcher's configured endpoint cannot be shown to equal the probed one.
 ENDPOINT_UNVERIFIED = "ENDPOINT_UNVERIFIED"
 
@@ -172,43 +169,35 @@ def _wait_for_bridge_ready(client: BridgeClient, timeout_seconds: float) -> dict
         time.sleep(0.5)
 
 
+_REMEDIES = {
+    ENDPOINT_UNVERIFIED: "Start the service yourself on the probed endpoint; recovery only launches a "
+    "configuration shown to serve it (ZOTERO_REAL_PROFILE prefs.js port, or a bridge-server unit with "
+    "explicit BRIDGE_HOST and BRIDGE_PORT).",
+}
+
+
 def _not_started(method: str | None, error_code: str) -> dict:
-    return {"method": method, "started": False, "pid": None, "error_code": error_code}
+    out = {"method": method, "started": False, "pid": None, "error_code": error_code}
+    if error_code in _REMEDIES:
+        out["remedy"] = _REMEDIES[error_code]
+    return out
 
 
 def _start_zotero_runtime(port: int) -> dict:
-    """Start local Zotero only through a launcher shown to serve the probed ``port``.
+    """Start local Zotero only when the launch is shown to serve the probed ``port``.
 
-    The workstation helper starts its own fixed profile on Zotero's default
-    port, so it is used only for that port. The xvfb fallback launches the
-    verified real profile (``ZOTERO_REAL_PROFILE``), whose prefs.js fixes the
-    port it will listen on.
+    The only launcher is xvfb-run with the verified real profile
+    (``ZOTERO_REAL_PROFILE``), whose prefs.js fixes the port it listens on.
+    Workstation helper scripts are never run: they start other services and do
+    not enforce the port.
     """
-    if port == _ZOTERO_DEFAULT_PORT and _trusted_file(ZOTERO_SERVICES_HELPER, executable=True):
-        try:
-            result = subprocess.run(
-                [str(ZOTERO_SERVICES_HELPER), "start"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=20,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return _not_started("zotero-services-tmux", "HELPER_TIMEOUT")
-        except OSError:
-            return _not_started("zotero-services-tmux", "LAUNCH_FAILED")
-        if result.returncode != 0:
-            return {**_not_started("zotero-services-tmux", "HELPER_FAILED"), "returncode": result.returncode}
-        return {"method": "zotero-services-tmux", "started": True, "pid": None, "error_code": None}
-
     xvfb_run = _system_binary("xvfb-run")
     if xvfb_run is None or not _trusted_file(ZOTERO_BINARY, executable=True):
         return _not_started("xvfb-run", "LAUNCHER_UNAVAILABLE")
     if not _trusted_profile(ZOTERO_REAL_PROFILE):
-        return _not_started("xvfb-run", "PROFILE_UNVERIFIED")
+        return {**_not_started("xvfb-run", ENDPOINT_UNVERIFIED), "detail": "PROFILE_UNVERIFIED"}
     if _profile_port(ZOTERO_REAL_PROFILE) != port:
-        return _not_started("xvfb-run", ENDPOINT_UNVERIFIED)
+        return {**_not_started("xvfb-run", ENDPOINT_UNVERIFIED), "detail": "PORT_MISMATCH"}
     try:
         process = subprocess.Popen(
             [str(xvfb_run), "-a", str(ZOTERO_BINARY), "-profile", str(ZOTERO_REAL_PROFILE)],
@@ -226,7 +215,7 @@ def _bridge_bind(endpoint: dict | None) -> tuple[str, int] | None:
     """The (host, port) a local bridge server must bind to serve exactly ``endpoint``."""
     if not endpoint or not endpoint["local"] or endpoint["scheme"] != "http":
         return None
-    host = "::1" if endpoint["host"] == "::1" else _BRIDGE_DEFAULT_HOST
+    host = "::1" if endpoint["host"] == "::1" else _BRIDGE_IPV4_HOST
     return host, endpoint["port"]
 
 
@@ -264,11 +253,11 @@ def _systemd_bridge_bind(systemctl: Path) -> tuple[str, tuple[str, int] | None]:
         return "unknown", None
     try:
         environment = dict(item.split("=", 1) for item in shlex.split(fields.get("Environment", "")) if "=" in item)
-        # Without an explicit BRIDGE_PORT the user manager's environment decides: unknown.
-        port = int(environment["BRIDGE_PORT"])
+        # Without explicit values the user manager's environment decides: unknown.
+        host, port = environment["BRIDGE_HOST"], int(environment["BRIDGE_PORT"])
     except (KeyError, ValueError):
         return "unknown", None
-    return "loaded", (environment.get("BRIDGE_HOST", _BRIDGE_DEFAULT_HOST), port)
+    return "loaded", (host, port)
 
 
 def _start_bridge_runtime(endpoint: dict | None) -> dict:
