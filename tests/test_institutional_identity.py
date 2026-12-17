@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import os
+import signal
+import sys
+import time
 import zlib
+from pathlib import Path
 from xml.sax.saxutils import escape
 
 import pytest
 
+from zotero_mcp.acquisition import institutional_identity as identity
 from zotero_mcp.acquisition.institutional_identity import (
     ArticleIdentityError,
     require_identity_capability,
@@ -103,8 +109,6 @@ def test_capability_probes_restricted_reader():
 
 
 def test_unavailable_capability_before_publisher_request(monkeypatch):
-    import sys
-
     monkeypatch.setattr(sys, "executable", "/nonexistent/fixture/interpreter")
     with pytest.raises(ArticleIdentityError, match="^CAPABILITY_UNAVAILABLE$"):
         require_identity_capability()
@@ -120,3 +124,82 @@ def test_structured_subject_needs_independent_registration():
     with pytest.raises(ArticleIdentityError) as error:
         verify_article(pdf(subject=f"Fictional Instrument Letters;1998;12;4;{DOI}"), DOI, TITLE)
     assert error.value.code == "ARTICLE_IDENTITY_UNVERIFIED"
+
+
+def _linux_rss(pid):
+    # Stand-in for the macOS footprint probe so the supervised path runs on the Linux test host.
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith("VmRSS:"):
+            return int(line.split()[1]) * 1024
+    raise OSError("no resident size")
+
+
+@pytest.mark.parametrize("platform,memory", [("darwin", False), ("linux", True)])
+def test_worker_memory_limit_by_platform(monkeypatch, platform, memory):
+    import resource
+
+    installed = {}
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(resource, "getrlimit", lambda name: (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
+    monkeypatch.setattr(resource, "setrlimit", lambda name, value: installed.__setitem__(name, value))
+    identity._limit_worker()
+    expected = {resource.RLIMIT_CPU: (4, 4), resource.RLIMIT_CORE: (0, 0)}
+    if memory:
+        expected[resource.RLIMIT_AS] = (512 * 1024**2, 512 * 1024**2)
+    assert installed == expected
+
+
+def test_darwin_parses_only_under_supervision(monkeypatch):
+    measured = []
+    monkeypatch.setattr(identity, "_darwin_footprint", lambda pid: measured.append(pid) or _linux_rss(pid))
+    monkeypatch.setattr(sys, "platform", "darwin")
+    require_identity_capability()
+    observed = verify_article(pdf(info_doi=DOI), DOI, TITLE)
+    assert observed["doi_source"] == "pdf.info.doi"
+    assert len(set(measured)) == 2
+
+
+def test_linux_keeps_kernel_address_space_limit(monkeypatch):
+    monkeypatch.setattr(identity, "_supervise", lambda *a, **k: pytest.fail("Linux must not use the supervisor"))
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert verify_article(pdf(info_doi=DOI), DOI, TITLE)["doi"] == DOI
+
+
+def test_unmeasurable_worker_fails_closed_before_input(monkeypatch, tmp_path):
+    def unmeasurable(pid):
+        raise OSError("probe unavailable")
+
+    marker = tmp_path / "received"
+    child = f"import sys; data = sys.stdin.buffer.read(); open({str(marker)!r}, 'wb').write(data)"
+    with pytest.raises(ArticleIdentityError, match="^CAPABILITY_UNAVAILABLE$"):
+        identity._supervise([sys.executable, "-I", "-c", child], b"%PDF-payload", measure=unmeasurable)
+    assert not marker.exists()
+
+    monkeypatch.setattr(identity, "_darwin_footprint", unmeasurable)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    with pytest.raises(ArticleIdentityError, match="^CAPABILITY_UNAVAILABLE$"):
+        require_identity_capability()
+    with pytest.raises(ArticleIdentityError, match="^CAPABILITY_UNAVAILABLE$"):
+        verify_article(pdf(info_doi=DOI), DOI, TITLE)
+
+
+def test_over_cap_worker_group_is_killed(monkeypatch):
+    kills = []
+    real_killpg = os.killpg
+    monkeypatch.setattr(identity.os, "killpg", lambda pgid, sig: kills.append((pgid, sig)) or real_killpg(pgid, sig))
+    child = "import sys, time; sys.stdin.buffer.read(); block = b'x' * (256 << 20); time.sleep(30)"
+    started = time.monotonic()
+    with pytest.raises(ArticleIdentityError, match="^ARTICLE_PDF_INVALID$"):
+        identity._supervise([sys.executable, "-I", "-c", child], b"", measure=_linux_rss, cap=64 * 1024**2)
+    assert time.monotonic() - started < 5
+    assert len(kills) == 1 and kills[0][1] == signal.SIGKILL
+    with pytest.raises(ProcessLookupError):
+        os.killpg(kills[0][0], 0)
+
+
+def test_supervised_worker_wall_timeout():
+    child = "import time; time.sleep(30)"
+    started = time.monotonic()
+    with pytest.raises(ArticleIdentityError, match="^ARTICLE_PDF_INVALID$"):
+        identity._supervise([sys.executable, "-I", "-c", child], b"", measure=_linux_rss, timeout=0.5)
+    assert time.monotonic() - started < 5
