@@ -402,10 +402,18 @@ def test_zotero_is_not_started_for_a_profile_serving_another_port(monkeypatch, t
 
 
 def test_zotero_profile_port_from_prefs_is_honoured(monkeypatch, tmp_path):
+    # The fixed-port helper is skipped for a non-default port; the verified profile is launched directly.
     monkeypatch.setattr(bridge, "ZOTERO_SERVICES_HELPER", _executable(tmp_path / "helper"))
-    _real_profile(monkeypatch, tmp_path, port=23120)
-    monkeypatch.setattr(bridge.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0))
-    assert bridge._start_zotero_runtime(23120)["started"] is True
+    monkeypatch.setattr(bridge, "ZOTERO_BINARY", _executable(tmp_path / "opt" / "zotero"))
+    monkeypatch.setattr(bridge, "_system_binary", lambda name: _executable(tmp_path / "bin" / name))
+    profile = _real_profile(monkeypatch, tmp_path, port=23120)
+    run, popen = Mock(), Mock()
+    popen.return_value.pid = 7
+    monkeypatch.setattr(bridge.subprocess, "run", run)
+    monkeypatch.setattr(bridge.subprocess, "Popen", popen)
+    assert bridge._start_zotero_runtime(23120)["method"] == "xvfb-run"
+    run.assert_not_called()
+    assert popen.call_args[0][0][-1] == str(profile)
 
 
 def test_ambiguous_profile_port_is_unverified(monkeypatch, tmp_path):

@@ -186,7 +186,8 @@ def _start_zotero_runtime(port: int) -> dict:
         return _not_started(None, "PROFILE_UNVERIFIED")
     if _profile_port(ZOTERO_REAL_PROFILE) != port:
         return _not_started(None, ENDPOINT_UNVERIFIED)
-    if _trusted_file(ZOTERO_SERVICES_HELPER, executable=True):
+    # The workstation helper checks and serves Zotero's default port only.
+    if port == _ZOTERO_DEFAULT_PORT and _trusted_file(ZOTERO_SERVICES_HELPER, executable=True):
         try:
             result = subprocess.run(
                 [str(ZOTERO_SERVICES_HELPER), "start"],
