@@ -10,6 +10,7 @@ from .bridge_client import (
     BridgeDownloadResult,
     BridgeHealthResult,
 )
+from .worker_lease import to_thread
 
 
 class AsyncBridgeClient:
@@ -29,10 +30,10 @@ class AsyncBridgeClient:
         return self._sync_client.configured
 
     async def download(self, request: BridgeDownloadRequest) -> BridgeDownloadResult:
-        return await asyncio.to_thread(self._sync_client.download, request)
+        return await to_thread(self._sync_client.download, request)
 
     async def ack(self, request_id: str, transfer_id: str, outcome: AckOutcome) -> BridgeAckResult:
-        return await asyncio.to_thread(self._sync_client.ack, request_id, transfer_id, outcome)
+        return await to_thread(self._sync_client.ack, request_id, transfer_id, outcome)
 
     async def health(self) -> BridgeHealthResult:
         return await asyncio.to_thread(self._sync_client.health)

@@ -487,19 +487,19 @@ class SshBridge:
     async def download(
         self, request: BridgeDownloadRequest, before_dispatch: Callable[[], None] | None = None
     ) -> BridgeDownloadResult:
-        import asyncio
+        from .worker_lease import to_thread
 
-        return await asyncio.to_thread(self.download_sync, request, before_dispatch)
+        return await to_thread(self.download_sync, request, before_dispatch)
 
     async def ack(self, request_id: str, transfer_id: str, outcome: str) -> BridgeAckResult:
-        import asyncio
+        from .worker_lease import to_thread
 
-        return await asyncio.to_thread(self.ack_sync, request_id, transfer_id, outcome)
+        return await to_thread(self.ack_sync, request_id, transfer_id, outcome)
 
     async def cleanup(self, request_id: str, transfer_id: str) -> dict:
-        import asyncio
+        from .worker_lease import to_thread
 
-        return await asyncio.to_thread(self.transport.cleanup, request_id, transfer_id)
+        return await to_thread(self.transport.cleanup, request_id, transfer_id)
 
     def answered(self, request_id: str) -> bool:
         """True once a final answer for the request is recorded (it never changes again)."""

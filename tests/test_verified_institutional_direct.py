@@ -972,3 +972,125 @@ async def test_a_historical_ssh_claim_refuses_an_unbound_replay_in_local_mode(la
         assert result == {"status": "failed", "error_code": "ZOTERO_DESTINATION_UNKNOWN"}
     assert local.calls == [] and lab.transport.calls == ["download"]
     assert not [n for n in _requests(lab) if ".institutional-" in n]  # nothing bound or claimed
+
+
+def _log_doi_lock(monkeypatch, log):
+    """Append "lock" and "unlock" (just before the release) for the per-DOI lock only."""
+    from contextlib import contextmanager
+
+    real = ingest_module.exclusive_lock
+
+    @contextmanager
+    def logged(identity):
+        with real(identity):
+            doi = identity[0] == "verified-institutional-doi"
+            if doi:
+                log.append("lock")
+            try:
+                yield
+            finally:
+                if doi:
+                    log.append("unlock")
+
+    monkeypatch.setattr(ingest_module, "exclusive_lock", logged)
+
+
+class _ShutdownWhileBlocked:
+    """One acquisition under a real ``asyncio.run`` whose main returns while the worker blocks.
+
+    The shutdown cancels every task: the outer coroutine and its shielded ``_acquire``.
+    On Python 3.11+ it then joins the default executor, so the side thread ends only
+    after the blocked worker returns.
+    """
+
+    def __init__(self, lab, entered):
+        self.outer_exited = threading.Event()
+        self.errors = []
+
+        async def acquisition():
+            try:
+                return await lab.run()
+            finally:
+                self.outer_exited.set()
+
+        async def main():
+            asyncio.ensure_future(acquisition())
+            assert await asyncio.to_thread(entered.wait, 20)
+
+        def target():
+            try:
+                asyncio.run(main())
+            except BaseException as exc:  # noqa: BLE001 - reported by the test
+                self.errors.append(exc)
+
+        self.thread = threading.Thread(target=target, daemon=True)
+        self.thread.start()
+
+    def join(self):
+        self.thread.join(30)
+        assert not self.thread.is_alive() and not self.errors, self.errors
+
+
+def test_shutdown_during_claim_publication_holds_the_doi_lock_until_the_worker_returns(lab, monkeypatch):
+    """Review P1: asyncio.run shutdown cancels both tasks while the SSH dispatch publishes its claim."""
+    from zotero_mcp.acquisition.remote_ownership import RemoteOwnershipStore
+
+    log = lab.transport.calls
+    _log_doi_lock(monkeypatch, log)
+    entered, release = threading.Event(), threading.Event()
+    real = RemoteOwnershipStore.dispatch_record
+
+    def blocking(self, request_id, kind, proposed=None):
+        if kind == "claim" and proposed is not None:
+            entered.set()
+            assert release.wait(20)
+        return real(self, request_id, kind, proposed)
+
+    monkeypatch.setattr(RemoteOwnershipStore, "dispatch_record", blocking)
+    run = _ShutdownWhileBlocked(lab, entered)
+    try:
+        assert run.outer_exited.wait(20)  # both tasks are gone; the worker still blocks
+        assert log == ["lock"]
+        other = str(uuid.uuid4())  # another job: another request ID, same DOI and library
+        assert asyncio.run(lab.run(job_id=other)) == {"status": "failed", "error_code": "ZOTERO_LIBRARY_BUSY"}
+    finally:
+        release.set()
+        run.join()
+    # The worker sent its one download while the lock was held; nothing follows the release.
+    assert log == ["lock", "download", "unlock"]
+    done = asyncio.run(lab.run())  # the recorded answer resumes the job: no second download
+    assert done["status"] == "complete" and log.count("download") == 1
+
+
+def test_shutdown_during_ingest_holds_the_doi_lock_until_the_worker_returns(lab, monkeypatch):
+    log = lab.transport.calls
+    _log_doi_lock(monkeypatch, log)
+    entered, release = threading.Event(), threading.Event()
+    real = mode._ingest
+
+    def blocking(*args):
+        entered.set()
+        assert release.wait(20)
+        try:
+            return real(*args)
+        finally:
+            log.append("ingested")
+
+    monkeypatch.setattr(mode, "_ingest", blocking)
+    run = _ShutdownWhileBlocked(lab, entered)
+    try:
+        assert run.outer_exited.wait(20)
+        assert log == ["lock", "download", "fetch", "ack"]
+        assert asyncio.run(lab.run(job_id=str(uuid.uuid4()))) == {
+            "status": "failed",
+            "error_code": "ZOTERO_LIBRARY_BUSY",
+        }
+    finally:
+        release.set()
+        run.join()
+    assert log == ["lock", "download", "fetch", "ack", "ingested", "unlock"]
+    assert lab.zot.summary(DOI)["pdfs"] == 1
+    monkeypatch.setattr(mode, "_ingest", real)
+    done = asyncio.run(lab.run())  # the same job resumes; the stored PDF is reused, not written again
+    assert done["status"] == "complete" and lab.zot.summary(DOI)["pdfs"] == 1
+    assert log.count("download") == 1

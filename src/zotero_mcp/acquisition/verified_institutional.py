@@ -35,6 +35,7 @@ from .institutional_library import LibraryVerificationError
 from .pdf_validation import PDF_VALIDATION_LIMIT, PdfValidationError, verify_pdf
 from .remote_ownership import dispatch_record_name
 from .verified_bridge import VerifiedBridgeAcquisition, transfer_mode
+from .worker_lease import to_thread, worker_lease
 
 
 def _require(condition, code):
@@ -220,7 +221,7 @@ def _read_owned(store, receipt):
 
 async def _one_response(bridge, store, job, request, expected_final_url, hosts, before_dispatch):
     """The request's one recorded response; ``before_dispatch`` runs before any browser work."""
-    saved = await asyncio.to_thread(_event, store, job, "response")
+    saved = await to_thread(_event, store, job, "response")
     if saved is None:
         recovers = getattr(bridge, "recovers_dispatch", False)
         if recovers:
@@ -230,11 +231,11 @@ async def _one_response(bridge, store, job, request, expected_final_url, hosts, 
             reply = await bridge.download(request, before_dispatch=before_dispatch)
         else:
             # A recorded claim without a response may already have run the browser.
-            _require(await asyncio.to_thread(_event, store, job, "dispatch") is None, "BRIDGE_DISPATCH_UNCERTAIN")
-            await asyncio.to_thread(before_dispatch)
+            _require(await to_thread(_event, store, job, "dispatch") is None, "BRIDGE_DISPATCH_UNCERTAIN")
+            await to_thread(before_dispatch)
             # Reserve before transport. A lost reply cannot authorize a second browser download.
             claim = {"request_id": request.request_id, "nonce": str(uuid.uuid4())}
-            winner = await asyncio.to_thread(_event, store, job, "dispatch", claim)
+            winner = await to_thread(_event, store, job, "dispatch", claim)
             _require(winner == claim, "BRIDGE_DISPATCH_UNCERTAIN")
             reply = await bridge.download(request)
         if reply.status == "complete":
@@ -242,12 +243,12 @@ async def _one_response(bridge, store, job, request, expected_final_url, hosts, 
             saved.pop("message")
         else:
             code = reply.error_code or "BRIDGE_RESPONSE_INVALID"
-            if recovers and not await asyncio.to_thread(bridge.answered, request.request_id):
+            if recovers and not await to_thread(bridge.answered, request.request_id):
                 # The bridge recorded no final answer (nothing is known about the
                 # remote row yet): never record this failure as the job's answer.
                 raise BridgeOwnershipError(code)
             saved = {"error_code": code}
-        await asyncio.to_thread(_event, store, job, "response", saved)
+        await to_thread(_event, store, job, "response", saved)
     if set(saved) == {"error_code"}:
         raise BridgeOwnershipError(saved["error_code"])
     result = BridgeDownloadResult(**saved)
@@ -437,7 +438,7 @@ def _utcnow():
 
 async def _cleanup_after_expiry(bridge, store, job, receipt, expires_at):
     """Cleanup only after the ACK is recorded and the transfer expired; named transfer only."""
-    if not hasattr(bridge, "cleanup") or await asyncio.to_thread(_event, store, job, "cleanup") is not None:
+    if not hasattr(bridge, "cleanup") or await to_thread(_event, store, job, "cleanup") is not None:
         return
     expiry = datetime.strptime(expires_at, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
     if _utcnow() < expiry:
@@ -449,7 +450,7 @@ async def _cleanup_after_expiry(bridge, store, job, receipt, expires_at):
     # Before the producer's own clock passes expires_at it only preserves the stage.
     if reply.get("state") in ("accepted", "expired") and reply.get("preserved") == 0:
         record = {"request_id": receipt.request_id, "transfer_id": receipt.transfer_id, "state": reply["state"]}
-        await asyncio.to_thread(_event, store, job, "cleanup", record)
+        await to_thread(_event, store, job, "cleanup", record)
 
 
 async def _identity_failed(bridge, store, job, verdict):
@@ -464,15 +465,15 @@ async def _identity_failed(bridge, store, job, verdict):
     if not getattr(bridge, "recovers_dispatch", False):
         return out
     rid, tid = verdict["request_id"], verdict["transfer_id"]
-    await asyncio.to_thread(store.quarantine, rid, tid)
+    await to_thread(store.quarantine, rid, tid)
     binding = {"request_id": rid, "transfer_id": tid, "outcome": "accepted"}
-    prior = await asyncio.to_thread(_event, store, job, "ack")
+    prior = await to_thread(_event, store, job, "ack")
     if prior is not None:
         _require(prior == binding, "STORAGE_FAILURE")
         return out
     ack = await bridge.ack(rid, tid, "accepted")
     if ack.status == "acknowledged" and ack.request_id == rid and ack.transfer_id == tid and ack.outcome == "accepted":
-        await asyncio.to_thread(_event, store, job, "ack", binding)
+        await to_thread(_event, store, job, "ack", binding)
     else:
         out["ack_pending"] = True  # The verdict stands; a replay retries only the ACK.
     return out
@@ -547,20 +548,23 @@ async def acquire_verified_institutional(identifier, session_name, job_id, inges
                 )
             except LockBusy:
                 raise BridgeOwnershipError("ZOTERO_LIBRARY_BUSY") from None
-            # The DOI lock outlives every threaded worker of this call. A cancelled
-            # caller stops waiting, but the lock is held until the running worker
-            # (preflight, dispatch, fetch or ingest) has exited; the work then stops
-            # at its next checkpoint, before any new dispatch or ingest.
+            # The DOI lock outlives every worker thread of this call (preflight,
+            # dispatch, fetch, ACK or ingest), whatever happens to the tasks: the
+            # lease releases it only after this scope has exited and the last such
+            # thread has returned. A cancelled caller also waits for the task, and
+            # the work stops at its next checkpoint, before any new dispatch or ingest.
             cancelled = threading.Event()
-            work = asyncio.ensure_future(
-                _acquire(owner, spec, url, hosts, session_name, job_id, identifier, clients, ingest, cancelled)
-            )
-            try:
-                return await asyncio.shield(work)
-            except asyncio.CancelledError:
-                cancelled.set()
-                await _drain(work)
-                raise
+            with worker_lease(held.pop_all().close):
+                work = asyncio.ensure_future(
+                    _acquire(owner, spec, url, hosts, session_name, job_id, identifier, clients, ingest, cancelled)
+                )
+                work.add_done_callback(lambda task: task.cancelled() and cancelled.set())
+                try:
+                    return await asyncio.shield(work)
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    await _drain(work)
+                    raise
     except (
         BridgeOwnershipError,
         ArticleIdentityError,
@@ -602,26 +606,26 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
     label = "verified_institutional_v2" if direct else "verified_institutional_v1"
     identity["input_sha256"] = hashlib.sha256(_encode([label, scope_hash])).hexdigest()
     request = BridgeDownloadRequest(spec["doi"], url, session_name, allowed_domains=hosts)
-    binding = await asyncio.to_thread(bind_candidates, store, identity, [(request, job_id, "institutional", "")], None)
+    binding = await to_thread(bind_candidates, store, identity, [(request, job_id, "institutional", "")], None)
     request.request_id = binding["candidates"][0]["request_id"]
     # The job's library is bound durably before any dispatch or ingest. A replay
     # against another library is refused, never written there.
     fresh = []
-    bound = await asyncio.to_thread(_event, store, job_id, "destination")
+    bound = await to_thread(_event, store, job_id, "destination")
     if bound is None:
         # A job with earlier evidence but no binding (written before bindings
         # existed) has an unknown library: refuse, never ingest, never guess.
         _require(
-            not await asyncio.to_thread(_has_prior_evidence, store, job_id, request.request_id),
+            not await to_thread(_has_prior_evidence, store, job_id, request.request_id),
             "ZOTERO_DESTINATION_UNKNOWN",
         )
         # Commit the destination only after it was read successfully: a failed
         # read leaves the job free to bind a corrected library. A successful one
         # binds it, a duplicate result included, before anything is returned.
-        await asyncio.to_thread(require_capability)
-        found = await asyncio.to_thread(_preflight, clients[1], spec)
+        await to_thread(require_capability)
+        found = await to_thread(_preflight, clients[1], spec)
         checkpoint()
-        bound = await asyncio.to_thread(_event, store, job_id, "destination", dest)
+        bound = await to_thread(_event, store, job_id, "destination", dest)
         _require(bound == dest, "ZOTERO_DESTINATION_CHANGED")
         if found is not None:
             return {"status": "duplicate", "zotero_preflight": found}
@@ -649,14 +653,14 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
         # Already stored once and verified: no browser, SSH download or publisher request.
         return {"status": "duplicate", "zotero_preflight": found.found}
     # A terminal negative verdict is final: a replay never re-adopts, re-reads or re-verifies.
-    verdict = await asyncio.to_thread(_event, store, job_id, "verdict")
+    verdict = await to_thread(_event, store, job_id, "verdict")
     if verdict is None:
         checkpoint()
-        await asyncio.to_thread(require_capability)
-        receipt = await asyncio.to_thread(store.adopt, result)
-        body = await asyncio.to_thread(_read_owned, store, receipt)
+        await to_thread(require_capability)
+        receipt = await to_thread(store.adopt, result)
+        body = await to_thread(_read_owned, store, receipt)
         try:
-            article = await asyncio.to_thread(_verify_bytes, body, spec)
+            article = await to_thread(_verify_bytes, body, spec)
         except (ArticleIdentityError, PdfValidationError) as exc:
             if exc.code not in TERMINAL_VERDICTS:
                 raise  # Not a verdict about these bytes (a missing parser, a worker timeout).
@@ -668,7 +672,7 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
                 "outcome": "identity_failed",
                 "error_code": exc.code,
             }
-            await asyncio.to_thread(_event, store, job_id, "verdict", verdict)
+            await to_thread(_event, store, job_id, "verdict", verdict)
     if verdict is not None:
         _require(
             verdict["request_id"] == result.request_id and verdict["transfer_id"] == result.transfer_id,
@@ -701,9 +705,9 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
             "final_url_sha256": hashlib.sha256(result.final_url.encode()).hexdigest(),
             "session_name": session_name,
         }
-    await asyncio.to_thread(_event, store, job_id, "article", proof)
+    await to_thread(_event, store, job_id, "article", proof)
     ack_binding = {"request_id": receipt.request_id, "transfer_id": receipt.transfer_id, "outcome": "accepted"}
-    prior = await asyncio.to_thread(_event, store, job_id, "ack")
+    prior = await to_thread(_event, store, job_id, "ack")
     if prior is None:
         ack = await bridge.ack(receipt.request_id, receipt.transfer_id, "accepted")
         _require(
@@ -713,7 +717,7 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
             and ack.outcome == "accepted",
             ack.error_code or "BRIDGE_RESPONSE_INVALID",
         )
-        await asyncio.to_thread(_event, store, job_id, "ack", ack_binding)
+        await to_thread(_event, store, job_id, "ack", ack_binding)
     else:
         _require(prior == ack_binding, "STORAGE_FAILURE")
     await _cleanup_after_expiry(bridge, store, job_id, receipt, result.expires_at)
@@ -724,15 +728,13 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
         "ack_boundary": "verified_owner_pdf",
     }
     if ingest:
-        library = await asyncio.to_thread(_event, store, job_id, "library")
+        library = await to_thread(_event, store, job_id, "library")
         if library is None:
             checkpoint()
-            library = await asyncio.to_thread(
-                _ingest, clients, spec, receipt, body, _note_lines(spec, proof), store.owner_root
-            )
+            library = await to_thread(_ingest, clients, spec, receipt, body, _note_lines(spec, proof), store.owner_root)
             library["library"] = dest
             # The verified library receipt is durable: a replay returns it unchanged.
-            await asyncio.to_thread(_event, store, job_id, "library", library)
+            await to_thread(_event, store, job_id, "library", library)
         _require(library["library"] == dest and library["sha256"] == receipt.sha256, "STORAGE_FAILURE")
         out["library_receipt"] = library
     return out
