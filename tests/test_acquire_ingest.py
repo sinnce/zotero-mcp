@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from conftest import make_pdf
 
 from zotero_mcp.acquisition.bridge_client import BridgeDownloadResult, BridgeHealthResult
 from zotero_mcp.acquisition.config import AcquisitionConfig, InstitutionalConfig
@@ -18,7 +19,7 @@ from zotero_mcp.tools.acquire_paper import acquire_paper
 
 READY_HEALTH = BridgeHealthResult(True, "http://127.0.0.1:9870", "ready", "Bridge is ready.")
 
-_SYNTHETIC_PDF = b"%PDF-1.4\n% synthetic offline test artifact\n%%EOF\n"
+_SYNTHETIC_PDF = make_pdf("synthetic offline test artifact")
 _ARTIFACT_DIR: dict = {}
 
 
@@ -438,7 +439,7 @@ async def test_auto_ingest_preserves_download_on_quota_failure(mock_ctx, tmp_pat
     resolution = make_resolution(metadata={"title": "An arXiv paper"}, identifier_type="arxiv")
     resolution.identifier_value = "2401.12345"
     path = tmp_path / "article.pdf"
-    path.write_bytes(b"%PDF-synthetic")
+    path.write_bytes(make_pdf("arxiv synthetic"))
     zot = make_mock_zotero()
     zot.upload_attachments.side_effect = RequestEntityTooLargeError()
 

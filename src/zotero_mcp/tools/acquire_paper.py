@@ -27,6 +27,12 @@ from zotero_mcp.acquisition.bridge_client import (
 from zotero_mcp.acquisition.config import load_acquisition_config
 from zotero_mcp.acquisition.download import ArtifactDownloader
 from zotero_mcp.acquisition.ingest import ingest_paper
+from zotero_mcp.acquisition.pdf_validation import (
+    INVALID_PDF,
+    PDF_VALIDATOR_UNAVAILABLE,
+    PdfValidationError,
+    validate_pdf_bytes,
+)
 from zotero_mcp.acquisition.resolver import resolve_access
 from zotero_mcp.acquisition.types import (
     AccessLocation,
@@ -66,10 +72,10 @@ PROVENANCE_FAILURE_CODES = frozenset(
         ARTIFACT_READ_ERROR,
         ARTIFACT_SIZE_MISSING,
         ARTIFACT_SIZE_MISMATCH,
+        INVALID_PDF,
+        PDF_VALIDATOR_UNAVAILABLE,
     }
 )
-
-_HASH_CHUNK = 1024 * 1024
 
 
 class _ProvenanceFailure(Exception):
@@ -80,11 +86,12 @@ class _ProvenanceFailure(Exception):
 
 
 def _bind_artifact(file_path, expected_size=None, *, require_size: bool = False) -> tuple[str, int]:
-    """Hash the real bytes on disk and return ``(sha256_hex, byte_count)``.
+    """Hash and validate the real PDF on disk and return ``(sha256_hex, byte_count)``.
 
     Raises ``_ProvenanceFailure`` if the file is missing/unreadable, if a
-    required size is missing, or if the on-disk size differs from the size
-    reported by the downloader.
+    required size is missing, if the on-disk size differs from the size
+    reported by the downloader, or if the bytes are not a structurally valid
+    PDF (truncated, damaged, encrypted, no pages, or no parser available).
     """
     if not file_path:
         raise _ProvenanceFailure(ARTIFACT_FILE_MISSING, "Downloader returned no file path")
@@ -95,24 +102,22 @@ def _bind_artifact(file_path, expected_size=None, *, require_size: bool = False)
         expected_size is None or isinstance(expected_size, bool) or not isinstance(expected_size, int)
     ):
         raise _ProvenanceFailure(ARTIFACT_SIZE_MISSING, "Downloader did not report an integer artifact size")
-    digest = hashlib.sha256()
-    byte_count = 0
     try:
-        with path.open("rb") as fh:
-            while True:
-                chunk = fh.read(_HASH_CHUNK)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                byte_count += len(chunk)
+        # One read: the hashed bytes and the validated bytes are the same buffer.
+        body = path.read_bytes()
     except OSError as exc:
         raise _ProvenanceFailure(ARTIFACT_READ_ERROR, f"Cannot read downloaded artifact: {exc.__class__.__name__}")
+    byte_count = len(body)
     if expected_size is not None and byte_count != expected_size:
         raise _ProvenanceFailure(
             ARTIFACT_SIZE_MISMATCH,
             f"Artifact size on disk ({byte_count}) differs from reported size ({expected_size})",
         )
-    return digest.hexdigest(), byte_count
+    try:
+        validate_pdf_bytes(body)
+    except PdfValidationError as exc:
+        raise _ProvenanceFailure(exc.code, exc.message) from None
+    return hashlib.sha256(body).hexdigest(), byte_count
 
 
 def _provenance_dict(provenance: ProvenanceMetadata) -> dict:

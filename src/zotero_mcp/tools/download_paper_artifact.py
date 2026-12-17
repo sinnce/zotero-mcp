@@ -47,8 +47,15 @@ async def download_paper_artifact(
     for key, value in result.provenance.to_dict().items():
         if value is not None:
             lines.append(f"{key}: {value}")
-    proxy_match = re.search(r"\.([^.]+\.edu|[^.]+\.ac\.[a-z]+)", url)
+    # Proxy identity comes from the hostname only, never the path, query or userinfo.
+    from urllib.parse import urlsplit
+
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        host = ""
+    proxy_match = re.search(r"(?:^|\.)([a-z0-9-]+\.edu|[a-z0-9-]+\.ac\.[a-z]+)$", host)
     if proxy_match:
-        lines.append(f"proxy_provider: {proxy_match.group(0)}")
+        lines.append(f"proxy_provider: {proxy_match.group(1)}")
 
     return "\n".join(lines)

@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from conftest import make_pdf
 
 from zotero_mcp.acquisition.async_bridge_client import AsyncBridgeClient
 from zotero_mcp.acquisition.bridge_client import (
@@ -28,7 +29,9 @@ from zotero_mcp.acquisition.config import AcquisitionConfig, InstitutionalConfig
 from zotero_mcp.acquisition.types import AccessLocation, AccessResolution, IngestResult
 from zotero_mcp.tools.acquire_paper import acquire_paper
 
-CONTENT = b"%PDF-1.7 bridge integrity fixture\n"
+CONTENT = make_pdf("bridge integrity fixture")
+# Same length, different bytes: substitution must fail on the hash, not the size.
+ATTACKER = b"%PDF-1.7 attacker-controlled bytes!" + b"!" * (len(CONTENT) - 35)
 READY_HEALTH = BridgeHealthResult(True, "http://127.0.0.1:9870", "ready", "Bridge is ready.")
 
 
@@ -405,14 +408,14 @@ def _rewrite_in_place(path):
 def _replace_by_rename(path):
     replacement = f"{path}.evil"
     with open(replacement, "wb") as handle:
-        handle.write(b"%PDF-1.7 attacker-controlled bytes!\n")
+        handle.write(ATTACKER)
     os.replace(replacement, path)
 
 
 def _replace_by_symlink(path):
     decoy = f"{path}.decoy"
     with open(decoy, "wb") as handle:
-        handle.write(b"%PDF-1.7 attacker-controlled bytes!\n")
+        handle.write(ATTACKER)
     os.unlink(path)
     os.symlink(decoy, path)
 

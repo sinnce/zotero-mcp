@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
+from conftest import make_pdf
 
 from zotero_mcp.acquisition.config import AcquisitionConfig, InstitutionalConfig
 from zotero_mcp.acquisition.types import AccessLocation, AccessResolution, ArtifactDownload
@@ -312,9 +313,9 @@ async def test_direct_attempt_failure_does_not_fall_back(configured_bridge, down
 @pytest.mark.asyncio
 async def test_unconfigured_bridge_uses_direct_downloader_only(downloader, tmp_path):
     pdf = tmp_path / "paper.pdf"
-    pdf.write_bytes(b"%PDF-1.4\n")
+    pdf.write_bytes(make_pdf("direct downloader"))
     downloader.return_value.download = AsyncMock(
-        return_value=ArtifactDownload(file_path=pdf, content_type="application/pdf", size_bytes=9)
+        return_value=ArtifactDownload(file_path=pdf, content_type="application/pdf", size_bytes=pdf.stat().st_size)
     )
 
     result, http_get, http_post = await _acquire()

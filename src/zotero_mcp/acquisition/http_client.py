@@ -8,6 +8,7 @@ import httpx
 logger = logging.getLogger(__name__)
 
 _RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+PARTIAL_CONTENT_MESSAGE = "Unexpected partial content response"
 
 
 @dataclass
@@ -65,6 +66,15 @@ async def fetch_with_retry(
                         success=False,
                         status_code=response.status_code,
                         error_message=f"HTTP {response.status_code}",
+                        redirect_chain=redirect_chain,
+                    )
+
+                # A partial response is never the whole artifact; no range was requested.
+                if response.status_code == 206 or "content-range" in response.headers:
+                    return HttpResult(
+                        success=False,
+                        status_code=response.status_code,
+                        error_message=PARTIAL_CONTENT_MESSAGE,
                         redirect_chain=redirect_chain,
                     )
 

@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
+from conftest import make_pdf
 
 from zotero_mcp.acquisition.async_bridge_client import AsyncBridgeClient
 from zotero_mcp.acquisition.bridge_client import (
@@ -27,7 +28,9 @@ from zotero_mcp.tools.acquire_paper import acquire_paper
 
 TOKEN = "test-token-that-is-long-enough-for-the-v2-contract"
 REQUEST_ID = "11111111-1111-4111-8111-111111111111"
-CONTENT = b"%PDF-1.7 final hold fixture\n"
+CONTENT = make_pdf("final hold fixture")
+# Same length, different bytes: substitution must fail on the hash, not the size.
+ATTACKER = b"%PDF-1.7 attacker-controlled bytes!" + b"!" * (len(CONTENT) - 35)
 READY_HEALTH = BridgeHealthResult(True, "http://127.0.0.1:9870", "ready", "Bridge is ready.")
 _BRIDGE_ENV = ("ZOTERO_BRIDGE_TOKEN", "BRIDGE_AUTH_TOKEN", "BRIDGE_TOKEN", "BRIDGE_SERVER_URL")
 
@@ -185,7 +188,7 @@ def _rewrite_in_place(path):
 def _replace_by_symlink(path):
     decoy = f"{path}.decoy"
     with open(decoy, "wb") as handle:
-        handle.write(b"%PDF-1.7 attacker-controlled bytes!\n")
+        handle.write(ATTACKER)
     os.unlink(path)
     os.symlink(decoy, path)
 
@@ -307,10 +310,12 @@ def test_explicit_invalid_token_is_configured_but_invalid(monkeypatch, auth_toke
 
 
 def _direct_downloader(tmp_path):
-    (tmp_path / "direct.pdf").write_bytes(b"%")
+    (tmp_path / "direct.pdf").write_bytes(make_pdf("direct"))
     downloader = MagicMock()
     downloader.download = AsyncMock(
-        return_value=ArtifactDownload(file_path=tmp_path / "direct.pdf", content_type="application/pdf", size_bytes=1)
+        return_value=ArtifactDownload(
+            file_path=tmp_path / "direct.pdf", content_type="application/pdf", size_bytes=len(make_pdf("direct"))
+        )
     )
     return downloader
 

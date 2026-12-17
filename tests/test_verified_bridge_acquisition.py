@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from conftest import make_pdf
 
 from zotero_mcp.acquisition.async_bridge_client import AsyncBridgeClient
 from zotero_mcp.acquisition.bridge_client import (
@@ -29,7 +30,7 @@ REQUEST = "11111111-1111-4111-8111-111111111111"
 TRANSFER = "22222222-2222-4222-8222-222222222222"
 DOI = "10.5555/pkb46"
 URL = "https://fixture.example/p.pdf"
-PDF = b"%PDF-1.4\nsynthetic fixture\n%%EOF\n"
+PDF = make_pdf("verified bridge fixture")
 BASE = "http://127.0.0.1:43210"
 
 

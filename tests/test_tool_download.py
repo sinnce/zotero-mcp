@@ -1,6 +1,7 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from conftest import make_pdf
 
 from zotero_mcp.acquisition.bridge_client import BRIDGE_UNREACHABLE, BridgeHealthResult
 from zotero_mcp.acquisition.types import AccessLocation, AccessResolution, ArtifactDownload, PipelineError
@@ -17,7 +18,7 @@ def mock_ctx():
     return MagicMock()
 
 
-VALID_PDF = b"%PDF-1.4\ncontent"
+VALID_PDF = make_pdf("tool download fixture")
 
 
 @pytest.mark.asyncio
@@ -145,11 +146,11 @@ class TestBridgeFallback:
 
     async def test_http_path_unaffected(self, tmp_path):
         resolution = self._make_resolution(requires_session=False, url="https://arxiv.org/pdf/2301.00001.pdf")
-        (tmp_path / "paper.pdf").write_bytes(b"%PDF-" + b"x" * 2043)
+        (tmp_path / "paper.pdf").write_bytes(make_pdf("http path", pages=3))
         mock_artifact = ArtifactDownload(
             file_path=tmp_path / "paper.pdf",
             content_type="application/pdf",
-            size_bytes=2048,
+            size_bytes=len(make_pdf("http path", pages=3)),
         )
 
         with (

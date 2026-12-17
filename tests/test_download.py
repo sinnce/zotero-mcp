@@ -1,14 +1,13 @@
 import httpx
 import pytest
+from conftest import make_pdf
 from pytest_httpx import HTTPXMock
 
 from zotero_mcp.acquisition.config import AcquisitionConfig, DownloadConfig
 from zotero_mcp.acquisition.download import ArtifactDownloader
 from zotero_mcp.acquisition.types import ArtifactDownload, PipelineError
 
-VALID_PDF = (
-    b"%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\nxref\n0 1\n0000000000 65535 f \ntrailer<</Size 1>>\nstartxref\n9\n%%EOF"
-)
+VALID_PDF = make_pdf("download fixture")
 
 
 @pytest.fixture

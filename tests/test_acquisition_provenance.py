@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from conftest import make_pdf
 
 import zotero_mcp.acquisition.resolver as resolver_mod
 from zotero_mcp.acquisition.bridge_client import BridgeDownloadResult, BridgeHealthResult
@@ -30,7 +31,7 @@ from zotero_mcp.tools.acquire_paper import acquire_paper
 from zotero_mcp.tools.resolve_paper_access import resolve_paper_access
 
 DOI = "10.1234/prov.test"
-SYNTHETIC_PDF = b"%PDF-1.4\n" + b"% synthetic offline provenance artifact\n" * 64 + b"%%EOF\n"
+SYNTHETIC_PDF = make_pdf("synthetic offline provenance artifact")
 
 ACQ = "zotero_mcp.tools.acquire_paper"
 
