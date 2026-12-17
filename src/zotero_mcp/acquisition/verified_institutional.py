@@ -270,12 +270,14 @@ def _ingest_copy(owner_root, receipt, name, body):
     path = folder / name
     for leftover in os.listdir(folder):
         os.unlink(folder / leftover)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(body)
-        handle.flush()
-        os.fsync(handle.fileno())
     try:
+        # Creation and every write are inside the cleanup scope: a failed write,
+        # flush or fsync leaves no copy behind.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
         yield path
     finally:
         path.unlink(missing_ok=True)

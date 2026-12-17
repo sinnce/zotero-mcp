@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -340,6 +341,19 @@ def test_single_pdf_readback_refuses_a_second_pdf(tmp_path):
         )
     with pytest.raises(ValueError):
         ingest_module.single_pdf_readback(zot, "PARENT01", "PDFAAAAA", "0" * 64, 1)
+
+
+def test_a_failed_ingest_copy_write_leaves_nothing(tmp_path):
+    owner = tmp_path / "owner"
+    owner.mkdir(mode=0o700)
+    receipt = SimpleNamespace(transfer_id=str(uuid.uuid4()))
+    with pytest.raises(TypeError):
+        with mode._ingest_copy(owner, receipt, "10.1109_5.58356.pdf", 12345):  # write() raises before the body
+            raise AssertionError("never yielded")
+    assert os.listdir(owner / "ingest") == []
+    with mode._ingest_copy(owner, receipt, "10.1109_5.58356.pdf", b"%PDF-1.7") as path:
+        assert path.read_bytes() == b"%PDF-1.7"
+    assert os.listdir(owner / "ingest") == []
 
 
 def _parent_with(zot, child):
