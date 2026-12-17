@@ -189,15 +189,29 @@ class SshTransport:
                     pass
 
     def _run(self, proc, data, deadline, action, body):
-        try:
-            proc.stdin.write(data)
-            proc.stdin.close()
-        except OSError:
-            pass  # The reply (or its absence) decides.
+        # The request is written and the reply read under one deadline: a remote
+        # (or a stalled channel) that never drains stdin cannot block past it.
         fd = proc.stdout.fileno()
+        wfd = proc.stdin.fileno()
         os.set_blocking(fd, False)
+        os.set_blocking(wfd, False)
         selector = selectors.DefaultSelector()
         selector.register(fd, selectors.EVENT_READ)
+        selector.register(wfd, selectors.EVENT_WRITE)
+        pending = memoryview(data)
+        writing = True
+
+        def finish_writing():
+            nonlocal writing
+            writing = False
+            selector.unregister(wfd)
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass  # The reply (or its absence) decides.
+
+        if not pending:
+            finish_writing()
         buffer = bytearray()
         header = None
         sink = None
@@ -209,7 +223,17 @@ class SshTransport:
                 if remaining <= 0:
                     _kill(proc)
                     raise SshTransportError("TIMEOUT")
-                if not selector.select(min(remaining, 1.0)):
+                ready = {key.fd for key, _ in selector.select(min(remaining, 1.0))}
+                if writing and wfd in ready:
+                    try:
+                        pending = pending[os.write(wfd, pending[:_BLOCK]) :]
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        pending = pending[:0]  # The remote closed its stdin; the reply decides.
+                    if not pending:
+                        finish_writing()
+                if fd not in ready:
                     continue
                 try:
                     chunk = os.read(fd, _BLOCK)

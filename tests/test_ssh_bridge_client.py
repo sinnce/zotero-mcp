@@ -109,9 +109,11 @@ def test_unsafe_host_or_command_is_refused(host, command):
 SCRIPT = r"""
 import json, os, sys, time
 open(os.environ["SCRIPT_ARGV"], "w").write(json.dumps(sys.argv[1:]))
+plan = json.load(open(os.environ["SCRIPT_PLAN"]))
+if plan.get("sleep_before_stdin"):
+    time.sleep(plan["sleep_before_stdin"])  # a remote that never drains its stdin
 stdin = sys.stdin.buffer.read()
 open(os.environ["SCRIPT_STDIN"], "wb").write(stdin)
-plan = json.load(open(os.environ["SCRIPT_PLAN"]))
 if plan.get("sleep"):
     time.sleep(plan["sleep"])
 data = open(plan["out"], "rb").read()
@@ -131,9 +133,10 @@ def scripted(tmp_path, monkeypatch):
     monkeypatch.setenv("SCRIPT_ARGV", str(tmp_path / "argv.json"))
     monkeypatch.setenv("SCRIPT_STDIN", str(tmp_path / "stdin.json"))
 
-    def make(out: bytes, code: int, sleep: float = 0, deadline: float = 10):
+    def make(out: bytes, code: int, sleep: float = 0, deadline: float = 10, sleep_before_stdin: float = 0):
         (tmp_path / "out.bin").write_bytes(out)
         plan = {"out": str(tmp_path / "out.bin"), "code": code, "sleep": sleep}
+        plan["sleep_before_stdin"] = sleep_before_stdin
         (tmp_path / "plan.json").write_text(json.dumps(plan))
         monkeypatch.setenv("SCRIPT_PLAN", str(tmp_path / "plan.json"))
         config = SshConfig("pkb-mac", "remote-transfer", ssh=str(ssh), fetch_deadline=deadline, call_deadline=deadline)
@@ -229,6 +232,47 @@ def test_own_deadline_kills_a_silent_remote(scripted):
     with pytest.raises(SshTransportError) as caught:
         make(header(), 0, sleep=30, deadline=1).fetch(ROW, lambda chunk: None)
     assert caught.value.code == "TIMEOUT" and time.monotonic() - started < 8
+
+
+def test_one_deadline_covers_a_request_the_remote_never_reads(scripted, monkeypatch):
+    """stdin and stdout share the deadline: a full stdin pipe cannot block past it."""
+    import fcntl
+
+    make, _ = scripted
+    real = subprocess.Popen
+
+    def small_pipe(*args, **kwargs):
+        proc = real(*args, **kwargs)
+        fcntl.fcntl(proc.stdin.fileno(), 1031, 4096)  # F_SETPIPE_SZ: a 4 KiB pipe, like a slow channel
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", small_pipe)
+    transport = make(b"", 0, sleep_before_stdin=30, deadline=0.5)
+    payload = {"action": "lookup", "request": {"pad": "x" * 30000}}  # valid size, far above the pipe
+    started = time.monotonic()
+    with pytest.raises(SshTransportError) as caught:
+        transport.exchange(payload, 0.5)
+    elapsed = time.monotonic() - started
+    assert caught.value.code == "TIMEOUT" and elapsed < 2.5, elapsed
+
+
+def test_a_large_request_is_written_in_full_through_a_small_pipe(scripted, monkeypatch):
+    import fcntl
+
+    make, tmp = scripted
+    real = subprocess.Popen
+
+    def small_pipe(*args, **kwargs):
+        proc = real(*args, **kwargs)
+        fcntl.fcntl(proc.stdin.fileno(), 1031, 4096)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", small_pipe)
+    reply = {"transport": "pkb-bridge-ssh/2.1", "ok": True, "action": "lookup", "request_id": "r", "state": "absent"}
+    transport = make((json.dumps(reply) + "\n").encode(), 0, sleep_before_stdin=0.3, deadline=10)
+    payload = {"action": "lookup", "request": {"pad": "y" * 50000}}
+    assert transport.exchange(payload, 10)["state"] == "absent"
+    assert json.loads((tmp / "stdin.json").read_bytes()) == payload
 
 
 # Recovery rules (SshBridge) with an in-process transport ------------------------------
