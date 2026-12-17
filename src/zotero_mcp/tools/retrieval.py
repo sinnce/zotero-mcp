@@ -9,10 +9,11 @@ import stat
 import tempfile
 import time as _time
 from contextlib import suppress
+from importlib import import_module
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import unquote, urlparse
 
-import httpx
 from fastmcp import Context
 
 from zotero_mcp import client as _client
@@ -1030,7 +1031,8 @@ _RECEIPT_READ_TIMEOUT_S = 15.0
 _RECEIPT_CONNECT_TIMEOUT_S = 10.0
 _RECEIPT_DEADLINE_S = 60.0
 _RECEIPT_MAX_REDIRECTS = 3
-_RECEIPT_LINK_MODES = frozenset({"imported_file", "imported_url", "linked_file"})
+# Only Zotero-managed copies are persisted proof; linked files live outside storage.
+_RECEIPT_LINK_MODES = frozenset({"imported_file", "imported_url"})
 _RECEIPT_CHILD_TYPES = frozenset({"attachment", "note", "annotation"})
 _ZOTERO_KEY_RE = re.compile(r"[A-Z0-9]{8}")
 
@@ -1049,6 +1051,8 @@ _RECEIPT_ERROR_CATEGORIES = {
     "parent_deleted": "validation",
     "library_mismatch": "validation",
     "unexpected_file_location": "validation",
+    "storage_root_unavailable": "validation",
+    "file_changed": "bytes",
     "missing_bytes": "bytes",
     "empty_file": "bytes",
     "not_pdf_signature": "bytes",
@@ -1088,32 +1092,42 @@ def _receipt_check_deadline(deadline: float) -> None:
         raise _ReceiptError("deadline_exceeded")
 
 
-def _receipt_timeout(deadline: float) -> httpx.Timeout:
+def _receipt_http(obj):
+    """The HTTP package behind a configured client or response (pyzotero >=1.18 uses httpx2).
+
+    Requests, timeouts, URLs and exceptions must come from the same package as the
+    client; mixing httpx objects into an httpx2 client raises TypeError.
+    """
+    return import_module(type(obj).__module__.split(".")[0])
+
+
+def _receipt_timeout(http, deadline: float):
     """Per-operation timeouts, never longer than the remaining deadline budget."""
     remaining = deadline - _time.monotonic()
     if remaining <= 0:
         raise _ReceiptError("deadline_exceeded")
-    return httpx.Timeout(min(_RECEIPT_READ_TIMEOUT_S, remaining), connect=min(_RECEIPT_CONNECT_TIMEOUT_S, remaining))
+    return http.Timeout(min(_RECEIPT_READ_TIMEOUT_S, remaining), connect=min(_RECEIPT_CONNECT_TIMEOUT_S, remaining))
 
 
-def _receipt_same_origin(a: httpx.URL, b: httpx.URL) -> bool:
+def _receipt_same_origin(a, b) -> bool:
     return (a.scheme, a.host, a.port) == (b.scheme, b.host, b.port)
 
 
 _RECEIPT_CREDENTIAL_HEADERS = ("authorization", "proxy-authorization", "zotero-api-key", "cookie")
 
 
-def _receipt_send(zot, url: str, deadline: float, *, params=None, strip_auth: bool = False) -> httpx.Response:
+def _receipt_send(zot, url: str, deadline: float, *, params=None, strip_auth: bool = False):
     """Send one streamed GET through the configured client, never following redirects.
 
     With ``strip_auth`` (any hop after leaving the API origin) the request is built
     bare, bypassing client-level headers and cookies, and sent with ``auth=None``
     so no configured credential can be reapplied.
     """
-    timeout = _receipt_timeout(deadline)
+    http = _receipt_http(zot.client)
+    timeout = _receipt_timeout(http, deadline)
     try:
         if strip_auth:
-            request = httpx.Request(
+            request = http.Request(
                 "GET",
                 url,
                 headers={"Accept-Encoding": "identity"},
@@ -1128,11 +1142,11 @@ def _receipt_send(zot, url: str, deadline: float, *, params=None, strip_auth: bo
             headers["Accept-Encoding"] = "identity"
             request = zot.client.build_request("GET", url, params=params, headers=headers, timeout=timeout)
             response = zot.client.send(request, stream=True, follow_redirects=False)
-    except httpx.TimeoutException:
+    except http.TimeoutException:
         raise _ReceiptError("timeout") from None
-    except httpx.UnsupportedProtocol:
+    except http.UnsupportedProtocol:
         raise _ReceiptError("unsupported_transport") from None
-    except httpx.HTTPError:
+    except http.HTTPError:
         raise _ReceiptError("transport_error") from None
     # Headers may have arrived late; do not start reading a body past the deadline.
     try:
@@ -1143,7 +1157,7 @@ def _receipt_send(zot, url: str, deadline: float, *, params=None, strip_auth: bo
     return response
 
 
-def _receipt_check_status(response: httpx.Response, missing_code: str) -> None:
+def _receipt_check_status(response, missing_code: str) -> None:
     if response.status_code == 200:
         return
     if response.status_code in (404, 410):
@@ -1153,8 +1167,9 @@ def _receipt_check_status(response: httpx.Response, missing_code: str) -> None:
     raise _ReceiptError("upstream_error")
 
 
-def _receipt_iter_body(response: httpx.Response, limit: int, deadline: float, too_large_code: str):
+def _receipt_iter_body(response, limit: int, deadline: float, too_large_code: str):
     """Yield raw body chunks, failing before or as soon as ``limit`` would be exceeded."""
+    http = _receipt_http(response)
     declared = response.headers.get("content-length")
     if declared is not None:
         # Digits only: rejects negative, signed, empty and list-valued lengths.
@@ -1174,9 +1189,9 @@ def _receipt_iter_body(response: httpx.Response, limit: int, deadline: float, to
                 raise _ReceiptError(too_large_code)
             _receipt_check_deadline(deadline)
             yield chunk
-    except httpx.TimeoutException:
+    except http.TimeoutException:
         raise _ReceiptError("timeout") from None
-    except httpx.HTTPError:
+    except http.HTTPError:
         raise _ReceiptError("stream_error") from None
 
 
@@ -1205,8 +1220,8 @@ def _receipt_check_library(zot, item: dict[str, Any]) -> tuple[str, str] | None:
     """Validate the API-reported ``library`` object against the configured client.
 
     pyzotero stores ``library_type`` plural ("users"/"groups"); the API reports it
-    singular. The id is checked except for the local user library, where the
-    ``/users/0`` alias legitimately reports the real user id. Returns the reported
+    singular. The id is always checked, except when the local client is configured
+    with the ``/users/0`` alias, which legitimately reports the real user id. Returns the reported
     (type, id) for cross-item comparison, or None when the API omits it.
     """
     if "library" not in item:
@@ -1219,7 +1234,8 @@ def _receipt_check_library(zot, item: dict[str, Any]) -> tuple[str, str] | None:
         raise _ReceiptError("library_mismatch")
     if lib_type != str(zot.library_type).removesuffix("s"):
         raise _ReceiptError("library_mismatch")
-    if not (getattr(zot, "local", False) and lib_type == "user") and str(lib_id) != str(zot.library_id):
+    local_alias = getattr(zot, "local", False) and lib_type == "user" and str(zot.library_id) == "0"
+    if not local_alias and str(lib_id) != str(zot.library_id):
         raise _ReceiptError("library_mismatch")
     return lib_type, str(lib_id)
 
@@ -1246,63 +1262,123 @@ def _receipt_fetch_item(
     return data, _receipt_check_library(zot, item)
 
 
-def _receipt_hash_local_file(location: str, key: str, link_mode: str, deadline: float) -> tuple[int, str]:
+def _receipt_storage_root() -> Path:
+    """Zotero's managed storage directory: ``ZOTERO_STORAGE_ROOT`` or ``~/Zotero/storage``."""
+    configured = os.getenv("ZOTERO_STORAGE_ROOT")
+    root = Path(configured) if configured else Path.home() / "Zotero" / "storage"
+    if not root.is_absolute():
+        raise _ReceiptError("storage_root_unavailable")
+    return root
+
+
+def _receipt_file_identity(st: os.stat_result) -> tuple:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _receipt_hash_local_file(location: str, key: str, filename: Any, deadline: float) -> tuple[int, str]:
     """Read the file:// target the local Zotero API redirected to for this exact key.
 
-    Only reached from a local-mode redirect issued by the configured endpoint.
-    pyzotero's FileTransport buffers whole files, so the file is opened here
-    directly: regular files only, size checked via fstat before reading, then
-    streamed in bounded chunks with the byte limit re-enforced while reading.
+    Only reached from a local-mode redirect issued by the configured endpoint. The
+    target must be exactly ``<storage root>/<attachment key>/<metadata filename>``;
+    the key folder and file are opened relative to the storage root without
+    following symlinks. Regular files only, size checked via fstat before reading,
+    streamed in bounded chunks, and the file identity, size and timestamps are
+    re-checked after hashing so a concurrent rewrite cannot yield a receipt.
     """
+    if (
+        not isinstance(filename, str)
+        or not 0 < len(filename) <= 255
+        or filename in (".", "..")
+        or "/" in filename
+        or "\\" in filename
+        or "\x00" in filename
+    ):
+        raise _ReceiptError("unexpected_file_location")
     parsed = urlparse(location)
     if parsed.netloc not in ("", "localhost"):
         raise _ReceiptError("unsupported_transport")
+    if parsed.query or parsed.fragment:
+        raise _ReceiptError("unexpected_file_location")
     path = unquote(parsed.path)
     if re.match(r"^/[A-Za-z]:/", path):
         path = path[1:]
     if "\x00" in path or not os.path.isabs(path):
         raise _ReceiptError("unsupported_transport")
-    # Zotero stores imported files as storage/<attachment key>/<filename>.
-    if link_mode != "linked_file" and os.path.basename(os.path.dirname(path)) != key:
+
+    root = _receipt_storage_root()
+    allowed = {os.path.join(str(root), key, filename), os.path.join(os.path.realpath(root), key, filename)}
+    if os.path.normpath(path) != path or path not in allowed:
         raise _ReceiptError("unexpected_file_location")
 
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(path, flags)
-    except PermissionError:
-        raise _ReceiptError("access_denied") from None
+        root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | cloexec)
     except OSError:
-        raise _ReceiptError("missing_bytes") from None
+        raise _ReceiptError("storage_root_unavailable") from None
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise _ReceiptError("missing_bytes")
-        if st.st_size > _RECEIPT_MAX_FILE_BYTES:
-            raise _ReceiptError("too_large")
-
-        def _chunks():
-            total = 0
-            while True:
-                _receipt_check_deadline(deadline)
-                try:
-                    chunk = os.read(fd, _RECEIPT_CHUNK_BYTES)
-                except OSError:
-                    raise _ReceiptError("stream_error") from None
-                if not chunk:
-                    return
-                total += len(chunk)
-                if total > _RECEIPT_MAX_FILE_BYTES:
+        try:
+            folder_fd = os.open(key, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | cloexec, dir_fd=root_fd)
+        except PermissionError:
+            raise _ReceiptError("access_denied") from None
+        except OSError:
+            raise _ReceiptError("missing_bytes") from None
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | nofollow | cloexec | getattr(os, "O_BINARY", 0)
+            try:
+                fd = os.open(filename, flags, dir_fd=folder_fd)
+            except PermissionError:
+                raise _ReceiptError("access_denied") from None
+            except OSError:
+                raise _ReceiptError("missing_bytes") from None
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise _ReceiptError("missing_bytes")
+                if st.st_size > _RECEIPT_MAX_FILE_BYTES:
                     raise _ReceiptError("too_large")
-                yield chunk
 
-        return _receipt_digest(_chunks())
+                def _chunks():
+                    total = 0
+                    while True:
+                        _receipt_check_deadline(deadline)
+                        try:
+                            chunk = os.read(fd, _RECEIPT_CHUNK_BYTES)
+                        except OSError:
+                            raise _ReceiptError("stream_error") from None
+                        if not chunk:
+                            return
+                        total += len(chunk)
+                        if total > _RECEIPT_MAX_FILE_BYTES:
+                            raise _ReceiptError("too_large")
+                        yield chunk
+
+                byte_count, sha256 = _receipt_digest(_chunks())
+                # The hashed bytes must be the whole, unchanged file still at that name.
+                try:
+                    after = os.fstat(fd)
+                    named = os.stat(filename, dir_fd=folder_fd, follow_symlinks=False)
+                except OSError:
+                    raise _ReceiptError("file_changed") from None
+                identity = _receipt_file_identity(st)
+                if (
+                    _receipt_file_identity(after) != identity
+                    or _receipt_file_identity(named) != identity
+                    or byte_count != st.st_size
+                ):
+                    raise _ReceiptError("file_changed")
+                return byte_count, sha256
+            finally:
+                os.close(fd)
+        finally:
+            os.close(folder_fd)
     finally:
-        os.close(fd)
+        os.close(root_fd)
 
 
-def _receipt_hash_file(zot, key: str, link_mode: str, deadline: float) -> tuple[int, str]:
+def _receipt_hash_file(zot, key: str, filename: Any, deadline: float) -> tuple[int, str]:
     """Stream /items/{key}/file from the configured API, following bounded, safe redirects."""
-    origin = httpx.URL(zot.endpoint)
+    origin = _receipt_http(zot.client).URL(zot.endpoint)
     url = f"{_receipt_base_url(zot)}/items/{key}/file"
     strip_auth = False
     for _ in range(_RECEIPT_MAX_REDIRECTS + 1):
@@ -1313,7 +1389,7 @@ def _receipt_hash_file(zot, key: str, link_mode: str, deadline: float) -> tuple[
                 if urlparse(location).scheme.lower() == "file":
                     if not (getattr(zot, "local", False) and _receipt_same_origin(response.url, origin)):
                         raise _ReceiptError("unsupported_transport")
-                    return _receipt_hash_local_file(location, key, link_mode, deadline)
+                    return _receipt_hash_local_file(location, key, filename, deadline)
                 try:
                     target = response.url.join(location)
                 except Exception:
@@ -1337,7 +1413,7 @@ def _receipt_hash_file(zot, key: str, link_mode: str, deadline: float) -> tuple[
 
 @mcp.tool(
     name="zotero_get_attachment_receipt",
-    description="Read-only receipt for a persisted Zotero PDF attachment: validates the exact attachment key, its PDF content type, link mode and owning parent item, then streams the stored file bytes (bounded) through the configured Zotero API and returns their byte count and SHA-256. Returns structured JSON; failures carry a stable error code only.",
+    description="Read-only receipt for a persisted Zotero PDF attachment: validates the exact attachment key, its PDF content type, Zotero-managed (imported) link mode and owning parent item, then streams the stored file bytes (bounded) through the configured Zotero API and returns their byte count and SHA-256. Returns structured JSON; failures carry a stable error code only.",
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def get_attachment_receipt(attachment_key: str, expected_parent_key: str | None = None) -> dict[str, Any]:
@@ -1391,7 +1467,7 @@ def get_attachment_receipt(attachment_key: str, expected_parent_key: str | None 
         if attachment_library and parent_library and attachment_library != parent_library:
             raise _ReceiptError("library_mismatch")
 
-        byte_count, sha256 = _receipt_hash_file(zot, attachment_key, link_mode, deadline)
+        byte_count, sha256 = _receipt_hash_file(zot, attachment_key, data.get("filename"), deadline)
         return {
             "schema_version": _RECEIPT_SCHEMA_VERSION,
             "status": "ok",

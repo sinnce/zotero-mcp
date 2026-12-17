@@ -7,14 +7,22 @@ import os
 import shutil
 import sys
 import time
+from importlib import import_module
 
-import httpx
 import pytest
 from pyzotero import zotero
 
 from zotero_mcp import client as _client
 from zotero_mcp._app import mcp
 from zotero_mcp.tools import retrieval
+
+# Every request, response, stream and error below comes from the HTTP package of
+# pyzotero's own client (httpx2 for pyzotero >=1.18), so the tool is exercised
+# against the production client type and not a look-alike.
+_PROBE = zotero.Zotero("1", "user", "probe")
+PYZOTERO_CLIENT_TYPE = type(_PROBE.client)
+_PROBE.client.close()
+http = import_module(PYZOTERO_CLIENT_TYPE.__module__.split(".")[0])
 
 SECRET = "SECRET-API-KEY-DO-NOT-LEAK"
 PARENT = "PARENT01"
@@ -48,7 +56,7 @@ def _parent(key=PARENT, item_type="journalArticle"):
     return {"key": key, "version": 1, "data": {"key": key, "itemType": item_type, "title": "Synthetic"}}
 
 
-class TrackingStream(httpx.SyncByteStream):
+class TrackingStream(http.SyncByteStream):
     """Unconsumed chunked stream that records consumption and closing.
 
     httpx eagerly reads ``content=``/``json=`` responses, so every body served to
@@ -66,7 +74,7 @@ class TrackingStream(httpx.SyncByteStream):
     def __iter__(self):
         for i, chunk in enumerate(self.chunks):
             if self.error_after is not None and i >= self.error_after:
-                raise httpx.ReadError(f"boom {SECRET} /private/path")
+                raise http.ReadError(f"boom {SECRET} /private/path")
             if self.delay:
                 time.sleep(self.delay)
             if self.on_chunk:
@@ -82,7 +90,7 @@ def _stream_response(content: bytes, headers=None, status=200):
     """Streaming response with a truthful Content-Length unless overridden."""
     merged = {"Content-Length": str(len(content))}
     merged.update(headers or {})
-    return httpx.Response(status, stream=TrackingStream([content] if content else []), headers=merged)
+    return http.Response(status, stream=TrackingStream([content] if content else []), headers=merged)
 
 
 class FakeLibrary:
@@ -108,7 +116,7 @@ class FakeLibrary:
         body = json.dumps(item).encode()
         return _stream_response(body, headers={"Content-Type": "application/json"})
 
-    def handler(self, request: httpx.Request) -> httpx.Response:
+    def handler(self, request: http.Request) -> http.Response:
         self.requests.append(request)
         prefix = f"/api/users/{self.library_id}/items/" if self.local else f"/users/{self.library_id}/items/"
         if (request.url.host, request.url.path) in self.routes:
@@ -120,10 +128,10 @@ class FakeLibrary:
         if rest.endswith("/file"):
             key = rest[: -len("/file")]
             if key not in self.files:
-                return httpx.Response(404, text=f"missing {SECRET}")
+                return http.Response(404, text=f"missing {SECRET}")
             return self.files[key](request)
         if rest not in self.items:
-            return httpx.Response(404, text="Not found")
+            return http.Response(404, text="Not found")
         return self.serve_item(self.items[rest])
 
     def file_paths(self):
@@ -136,10 +144,12 @@ def _make_zot(lib: FakeLibrary):
     else:
         zot = zotero.Zotero(library_id=lib.library_id, library_type="user", api_key=SECRET, local=False)
     zot.client.close()
-    # Mirror production: authenticated client-level headers, redirects enabled.
-    zot.client = httpx.Client(
-        transport=httpx.MockTransport(lib.handler), headers=zot.default_headers(), follow_redirects=True
+    # Mirror production: pyzotero's own client type, authenticated client-level
+    # headers, redirects enabled; only the transport is mocked.
+    zot.client = http.Client(
+        transport=http.MockTransport(lib.handler), headers=zot.default_headers(), follow_redirects=True
     )
+    assert type(zot.client) is PYZOTERO_CLIENT_TYPE
     return zot
 
 
@@ -164,6 +174,8 @@ def local(monkeypatch, tmp_path):
     lib = FakeLibrary(local=True)
     lib.add(_parent())
     lib.storage = tmp_path / "storage"
+    lib.storage.mkdir()
+    monkeypatch.setenv("ZOTERO_STORAGE_ROOT", str(lib.storage))
     zots = []
 
     def factory():
@@ -181,7 +193,7 @@ def _serve_bytes(content, headers=None):
 
 
 def _redirect_to(uri):
-    return lambda request: httpx.Response(302, headers={"Location": uri})
+    return lambda request: http.Response(302, headers={"Location": uri})
 
 
 def _store(lib, key, content):
@@ -236,7 +248,7 @@ def test_multi_chunk_stream_hash_and_client_closed(web):
     chunks = [b"%PDF-1.4\n", os.urandom(70_000), os.urandom(70_000)]
     stream = TrackingStream(chunks)
     web.add(_attachment(ATTACH, link_mode="imported_url"))
-    web.files[ATTACH] = lambda request: httpx.Response(200, stream=stream)
+    web.files[ATTACH] = lambda request: http.Response(200, stream=stream)
 
     result = _receipt()
 
@@ -266,7 +278,7 @@ def test_web_redirect_to_storage_strips_auth(web):
     assert all(r.headers.get("authorization") == f"Bearer {SECRET}" for r in api)
 
 
-class _ClientAuth(httpx.Auth):
+class _ClientAuth(http.Auth):
     """Configured client-level auth flow, as a caller could set on zot.client."""
 
     def auth_flow(self, request):
@@ -371,23 +383,157 @@ def test_local_imported_copy_survives_source_deletion(local, tmp_path):
     assert all(z.client.is_closed for z in local.zots)
 
 
-def test_local_linked_file_persisted_ok_and_dangling_fails(local, tmp_path):
+def test_local_linked_file_rejected_without_reading(local, tmp_path, monkeypatch):
+    # A linked file lives outside Zotero storage, so it is never persisted proof.
     target = tmp_path / "elsewhere" / "linked.pdf"
     target.parent.mkdir()
-    content = _pdf(b"linked")
-    target.write_bytes(content)
+    target.write_bytes(_pdf(b"linked"))
     local.add(_attachment(ATTACH, link_mode="linked_file"))
     local.files[ATTACH] = _redirect_to(target.as_uri())
+    opened = []
+    real_open = os.open
+    monkeypatch.setattr(retrieval.os, "open", lambda p, *a, **k: opened.append(p) or real_open(p, *a, **k))
 
-    ok = _receipt()
-    assert ok["status"] == "ok"
-    assert ok["link_mode"] == "linked_file"
-    assert ok["sha256"] == hashlib.sha256(content).hexdigest()
+    assert _code(_receipt()) == "unsupported_link_mode"
+    assert local.file_paths() == []
+    assert opened == []
 
-    target.unlink()
+
+def test_local_imported_dangling_fails(local):
+    local.add(_attachment(ATTACH))
+    local.files[ATTACH] = _redirect_to((local.storage / ATTACH / f"{ATTACH}.pdf").as_uri())
     failed = _receipt()
     assert _code(failed) == "missing_bytes"
-    assert str(target) not in json.dumps(failed)
+    assert str(local.storage) not in json.dumps(failed)
+
+
+def test_real_pyzotero_client_with_mocked_transport_only(web):
+    # P1-1 regression: the receipt builds requests and timeouts for the configured
+    # client's own HTTP package; mixing in httpx objects raised TypeError before.
+    content = _pdf(b"real client")
+    web.add(_attachment(ATTACH))
+    web.files[ATTACH] = _serve_bytes(content)
+    result = _receipt()
+    assert result["status"] == "ok", result
+    assert result["sha256"] == hashlib.sha256(content).hexdigest()
+    assert all(type(z.client) is PYZOTERO_CLIENT_TYPE for z in web.zots)
+    assert len(web.file_paths()) == 1
+
+
+def test_local_path_outside_storage_root_rejected(local, tmp_path):
+    # Right key folder and filename, but not under the configured storage root.
+    rogue = tmp_path / "elsewhere" / ATTACH / f"{ATTACH}.pdf"
+    rogue.parent.mkdir(parents=True)
+    rogue.write_bytes(_pdf(b"rogue"))
+    local.add(_attachment(ATTACH))
+    local.files[ATTACH] = _redirect_to(rogue.as_uri())
+    assert _code(_receipt()) == "unexpected_file_location"
+
+
+def test_local_filename_must_match_metadata(local):
+    folder = local.storage / ATTACH
+    folder.mkdir(parents=True)
+    other = folder / "other.pdf"
+    other.write_bytes(_pdf(b"sibling file"))
+    local.add(_attachment(ATTACH))  # metadata filename is ATTACH02.pdf
+    local.files[ATTACH] = _redirect_to(other.as_uri())
+    assert _code(_receipt()) == "unexpected_file_location"
+
+
+def test_local_dot_segments_rejected(local):
+    stored = _store(local, ATTACH, _pdf(b"x"))
+    local.add(_attachment(ATTACH))
+    sneaky = f"{local.storage.as_uri()}/{ATTACH}/../{ATTACH}/{stored.name}"
+    local.files[ATTACH] = _redirect_to(sneaky)
+    assert _code(_receipt()) == "unexpected_file_location"
+
+
+def test_local_symlinked_file_not_followed(local, tmp_path):
+    outside = tmp_path / "outside.pdf"
+    outside.write_bytes(_pdf(b"outside storage"))
+    folder = local.storage / ATTACH
+    folder.mkdir(parents=True)
+    (folder / f"{ATTACH}.pdf").symlink_to(outside)
+    local.add(_attachment(ATTACH))
+    local.files[ATTACH] = _redirect_to((folder / f"{ATTACH}.pdf").as_uri())
+    assert _code(_receipt()) == "missing_bytes"
+
+
+def test_local_symlinked_key_folder_not_followed(local, tmp_path):
+    outside = tmp_path / "outside-folder"
+    outside.mkdir()
+    (outside / f"{ATTACH}.pdf").write_bytes(_pdf(b"outside storage"))
+    (local.storage / ATTACH).symlink_to(outside, target_is_directory=True)
+    local.add(_attachment(ATTACH))
+    local.files[ATTACH] = _redirect_to((local.storage / ATTACH / f"{ATTACH}.pdf").as_uri())
+    assert _code(_receipt()) == "missing_bytes"
+
+
+def test_local_missing_storage_root_fails_closed(local, monkeypatch, tmp_path):
+    stored = _store(local, ATTACH, _pdf(b"x"))
+    monkeypatch.setenv("ZOTERO_STORAGE_ROOT", str(tmp_path / "no-such-storage"))
+    local.add(_attachment(ATTACH))
+    local.files[ATTACH] = _redirect_to(stored.as_uri())
+    assert _code(_receipt()) == "unexpected_file_location"
+    monkeypatch.setenv("ZOTERO_STORAGE_ROOT", "relative/storage")
+    assert _code(_receipt()) == "storage_root_unavailable"
+
+
+def test_local_file_rewritten_during_hash_rejected(local, monkeypatch):
+    content = _pdf(b"original", 200_000)
+    stored = _store(local, ATTACH, content)
+    local.add(_attachment(ATTACH))
+    local.files[ATTACH] = _redirect_to(stored.as_uri())
+    real_read = os.read
+    state = {"done": False}
+
+    def read_then_rewrite(fd, n):
+        chunk = real_read(fd, n)
+        if chunk and not state["done"]:
+            state["done"] = True
+            with open(stored, "ab") as handle:  # concurrent sync appends bytes
+                handle.write(b"appended")
+        return chunk
+
+    monkeypatch.setattr(retrieval.os, "read", read_then_rewrite)
+    assert _code(_receipt()) == "file_changed"
+
+
+def test_local_file_replaced_during_hash_rejected(local, monkeypatch):
+    content = _pdf(b"original", 200_000)
+    stored = _store(local, ATTACH, content)
+    local.add(_attachment(ATTACH))
+    local.files[ATTACH] = _redirect_to(stored.as_uri())
+    real_read = os.read
+    state = {"done": False}
+
+    def read_then_replace(fd, n):
+        chunk = real_read(fd, n)
+        if chunk and not state["done"]:
+            state["done"] = True
+            replacement = stored.with_name("replacement.tmp")
+            replacement.write_bytes(content)
+            os.replace(replacement, stored)  # same bytes, different file
+        return chunk
+
+    monkeypatch.setattr(retrieval.os, "read", read_then_replace)
+    assert _code(_receipt()) == "file_changed"
+
+
+def test_local_nonzero_user_library_id_is_checked(monkeypatch, tmp_path):
+    # Only the /users/0 alias may report a different user id.
+    lib = FakeLibrary(local=True, library_id="1111")
+    lib.library_obj = {"type": "user", "id": 2222}
+    lib.storage = tmp_path / "storage"
+    lib.storage.mkdir()
+    monkeypatch.setenv("ZOTERO_STORAGE_ROOT", str(lib.storage))
+    lib.add(_parent())
+    lib.add(_attachment(ATTACH))
+    stored = _store(lib, ATTACH, _pdf(b"x"))
+    lib.files[ATTACH] = _redirect_to(stored.as_uri())
+    monkeypatch.setattr(_client, "get_zotero_client", lambda: _make_zot(lib))
+    assert _code(_receipt()) == "library_mismatch"
+    assert lib.file_paths() == []
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc fd listing")
@@ -547,7 +693,7 @@ def test_invalid_input_makes_no_requests(web, key, parent):
 
 
 def test_local_imported_path_outside_key_folder_rejected(local, tmp_path):
-    rogue = tmp_path / "storage" / "OTHERKEY" / "x.pdf"
+    rogue = tmp_path / "storage" / "OTHERKEY" / f"{ATTACH}.pdf"
     rogue.parent.mkdir(parents=True)
     rogue.write_bytes(_pdf(b"rogue"))
     local.add(_attachment(ATTACH))
@@ -563,7 +709,7 @@ def _fd_count():
 def test_local_fifo_rejected_without_hang(local):
     folder = local.storage / ATTACH
     folder.mkdir(parents=True)
-    fifo = folder / "x.pdf"
+    fifo = folder / f"{ATTACH}.pdf"
     os.mkfifo(fifo)  # no writer: a blocking open or read would hang here
     local.add(_attachment(ATTACH))
     local.files[ATTACH] = _redirect_to(fifo.as_uri())
@@ -579,7 +725,7 @@ def test_local_fifo_rejected_without_hang(local):
 
 
 def test_local_directory_target_rejected(local):
-    target = local.storage / ATTACH / "dir.pdf"
+    target = local.storage / ATTACH / f"{ATTACH}.pdf"
     target.mkdir(parents=True)
     local.add(_attachment(ATTACH))
     local.files[ATTACH] = _redirect_to(target.as_uri())
@@ -593,7 +739,8 @@ def test_local_permission_error_access_denied(local, monkeypatch):
     real_open = os.open
 
     def guarded(path, flags, *args, **kwargs):
-        if os.fspath(path) == str(stored):
+        # The file is opened relative to its key folder descriptor.
+        if os.fspath(path) in (str(stored), stored.name):
             raise PermissionError(13, f"denied {SECRET}", str(stored))
         return real_open(path, flags, *args, **kwargs)
 
@@ -656,7 +803,7 @@ def test_missing_file_bytes(web):
 def test_too_large_declared_length_rejected_before_read(web):
     stream = TrackingStream([_pdf(b"x")])
     web.add(_attachment(ATTACH))
-    web.files[ATTACH] = lambda request: httpx.Response(
+    web.files[ATTACH] = lambda request: http.Response(
         200, stream=stream, headers={"Content-Length": str(64 * 1024 * 1024 + 1)}
     )
     assert _code(_receipt()) == "too_large"
@@ -668,7 +815,7 @@ def test_too_large_without_declared_length_stops_early(web, monkeypatch):
     monkeypatch.setattr(retrieval, "_RECEIPT_MAX_FILE_BYTES", 10_000)
     stream = TrackingStream([b"%PDF-" + b"a" * 4000] + [b"b" * 4000] * 50)
     web.add(_attachment(ATTACH))
-    web.files[ATTACH] = lambda request: httpx.Response(200, stream=stream)
+    web.files[ATTACH] = lambda request: http.Response(200, stream=stream)
 
     assert _code(_receipt()) == "too_large"
     assert stream.consumed <= 4
@@ -693,7 +840,7 @@ def test_metadata_body_bounded(web, monkeypatch):
 def test_stream_error_midway_no_leak(web):
     stream = TrackingStream([b"%PDF-1.4", b"more", b"more"], error_after=1)
     web.add(_attachment(ATTACH))
-    web.files[ATTACH] = lambda request: httpx.Response(200, stream=stream)
+    web.files[ATTACH] = lambda request: http.Response(200, stream=stream)
 
     result = _receipt()
     assert _code(result) == "stream_error"
@@ -706,7 +853,7 @@ def test_deadline_exceeded_during_stream(web, monkeypatch):
     monkeypatch.setattr(retrieval, "_RECEIPT_DEADLINE_S", 0.15)
     stream = TrackingStream([b"%PDF-1.4"] + [b"z" * 100] * 20, delay=0.05)
     web.add(_attachment(ATTACH))
-    web.files[ATTACH] = lambda request: httpx.Response(200, stream=stream)
+    web.files[ATTACH] = lambda request: http.Response(200, stream=stream)
 
     assert _code(_receipt()) == "deadline_exceeded"
     assert stream.consumed < 20
@@ -734,7 +881,7 @@ def test_slow_drip_deadline_checked_per_raw_chunk(web, monkeypatch):
     # 10k one-byte chunks: well under any read timeout each, far past the deadline in total.
     stream = TrackingStream([b"%PDF-"] + [b"x"] * 10_000, on_chunk=drip)
     web.add(_attachment(ATTACH))
-    web.files[ATTACH] = lambda request: httpx.Response(200, stream=stream)
+    web.files[ATTACH] = lambda request: http.Response(200, stream=stream)
 
     result = _receipt()
 
@@ -752,7 +899,7 @@ def test_late_headers_exhaust_budget_body_unread(web, monkeypatch):
 
     def late_headers(request):
         clock.now += retrieval._RECEIPT_DEADLINE_S + 1  # headers arrive after the deadline
-        return httpx.Response(200, stream=stream, headers={"Content-Length": "100"})
+        return http.Response(200, stream=stream, headers={"Content-Length": "100"})
 
     web.add(_attachment(ATTACH))
     web.files[ATTACH] = late_headers
@@ -772,7 +919,7 @@ def test_late_metadata_headers_stop_before_parent_and_file(web, monkeypatch):
 
     def late(request):
         clock.now += retrieval._RECEIPT_DEADLINE_S + 1
-        return httpx.Response(200, stream=stream)
+        return http.Response(200, stream=stream)
 
     web.routes[("api.zotero.org", f"/users/12345/items/{ATTACH}")] = late
     assert _code(_receipt()) == "deadline_exceeded"
@@ -825,7 +972,7 @@ def test_no_request_when_budget_already_spent(web, monkeypatch):
 def test_malformed_content_length_rejected(web, declared):
     stream = TrackingStream([_pdf(b"x")])
     web.add(_attachment(ATTACH))
-    web.files[ATTACH] = lambda request: httpx.Response(200, stream=stream, headers={"Content-Length": declared})
+    web.files[ATTACH] = lambda request: http.Response(200, stream=stream, headers={"Content-Length": declared})
     assert _code(_receipt()) == "upstream_error"
     assert stream.consumed == 0
     assert stream.closed
@@ -833,7 +980,7 @@ def test_malformed_content_length_rejected(web, declared):
 
 def test_negative_content_length_on_metadata_rejected(web):
     body = json.dumps(_attachment(ATTACH)).encode()
-    web.routes[("api.zotero.org", f"/users/12345/items/{ATTACH}")] = lambda request: httpx.Response(
+    web.routes[("api.zotero.org", f"/users/12345/items/{ATTACH}")] = lambda request: http.Response(
         200, stream=TrackingStream([body]), headers={"Content-Length": "-1"}
     )
     assert _code(_receipt()) == "upstream_error"
@@ -843,9 +990,9 @@ def test_negative_content_length_on_metadata_rejected(web):
 @pytest.mark.parametrize(
     "exc, code",
     [
-        (httpx.ConnectTimeout, "timeout"),
-        (httpx.ReadTimeout, "timeout"),
-        (httpx.ConnectError, "transport_error"),
+        (http.ConnectTimeout, "timeout"),
+        (http.ReadTimeout, "timeout"),
+        (http.ConnectError, "transport_error"),
     ],
 )
 def test_transport_exceptions_no_leak(web, exc, code):
@@ -912,7 +1059,7 @@ def test_compressed_transfer_rejected(web):
 
 def test_access_denied(web):
     web.add(_attachment(ATTACH))
-    web.files[ATTACH] = lambda request: httpx.Response(403, text=f"denied {SECRET}")
+    web.files[ATTACH] = lambda request: http.Response(403, text=f"denied {SECRET}")
     result = _receipt()
     assert _code(result) == "access_denied"
     assert SECRET not in json.dumps(result)
