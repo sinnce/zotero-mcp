@@ -52,6 +52,7 @@ class Transport:
         self.cleanups = []
         self.download_errors = []  # queued SshTransportError codes for the next downloads
         self.lookups = []  # queued lookup replies (dict merged into the reply, or an error code)
+        self.ack_errors = []  # queued SshTransportError codes for the next ACKs
         self.config = SimpleNamespace(fetch_deadline=30)
         self.transfer = str(uuid.uuid4())
         self.expires = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat(timespec="milliseconds")
@@ -100,6 +101,8 @@ class Transport:
 
     def ack(self, request_id, transfer_id, intent, receipt):
         self.calls.append("ack")
+        if self.ack_errors:
+            raise ssh_bridge_client.SshTransportError(self.ack_errors.pop(0))
         self.proof = (intent, receipt)
         return {"already_acknowledged": False}
 
@@ -280,12 +283,68 @@ async def test_final_url_must_equal_the_enrolled_stripped_url(lab, final_url):
 
 
 @pytest.mark.asyncio
-async def test_wrong_article_is_refused_unacknowledged_and_never_written(lab):
+async def test_wrong_article_is_quarantined_acknowledged_and_never_written(lab):
+    """Design 4: a terminal identity verdict, a quarantined owned object, ownership ACKed."""
     lab.transport.body = pdf(doi="10.1109/5.99999")
     result = await lab.run()
-    assert result["status"] == "failed" and result["error_code"].startswith("ARTICLE_IDENTITY")
-    assert lab.transport.calls == ["download", "fetch"]
+    assert result == {"status": "failed", "error_code": "ARTICLE_IDENTITY_MISMATCH"}
+    assert lab.transport.calls == ["download", "fetch", "ack"]
     assert lab.zot.summary(DOI)["writes"] == []
+    tid = lab.transport.transfer
+    assert os.listdir(lab.owner / "objects") == [] and os.listdir(lab.owner / "quarantine") == [tid + ".pdf"]
+    verdict = json.loads((lab.owner / "requests" / (lab.spec["job_id"] + ".institutional-verdict.json")).read_text())
+    assert verdict["outcome"] == "identity_failed" and verdict["transfer_id"] == tid
+    # The ACK carries the canonical proof of durable ownership.
+    intent, receipt = lab.transport.proof
+    assert json.loads(intent)["kind"] == "adoption_intent" and json.loads(receipt)["kind"] == "owned_pdf"
+    # Replay: the same terminal verdict, no SSH traffic at all, still no write.
+    assert await lab.run() == result
+    assert lab.transport.calls == ["download", "fetch", "ack"] and lab.zot.summary(DOI)["writes"] == []
+
+
+@pytest.mark.asyncio
+async def test_identity_failure_replay_retries_only_a_pending_ack(lab):
+    lab.transport.body = pdf(doi="10.1109/5.99999")
+    lab.transport.ack_errors.append("BRIDGE_UNREACHABLE")
+    first = await lab.run()
+    assert first == {"status": "failed", "error_code": "ARTICLE_IDENTITY_MISMATCH", "ack_pending": True}
+    assert lab.transport.calls == ["download", "fetch", "ack"]
+    assert await lab.run() == {"status": "failed", "error_code": "ARTICLE_IDENTITY_MISMATCH"}
+    assert lab.transport.calls == ["download", "fetch", "ack", "ack"]
+    assert await lab.run() == {"status": "failed", "error_code": "ARTICLE_IDENTITY_MISMATCH"}
+    assert lab.transport.calls == ["download", "fetch", "ack", "ack"]
+    assert lab.zot.summary(DOI)["writes"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_recorded_before_a_failed_quarantine_is_finished_by_the_replay(lab, monkeypatch):
+    from zotero_mcp.acquisition.remote_ownership import RemoteOwnershipStore
+
+    lab.transport.body = pdf(doi="10.1109/5.99999")
+    real = RemoteOwnershipStore.quarantine
+    with monkeypatch.context() as patch:
+        patch.setattr(RemoteOwnershipStore, "quarantine", lambda *a: (_ for _ in ()).throw(OSError("disk")))
+        assert (await lab.run())["status"] == "failed"
+    assert lab.transport.calls == ["download", "fetch"]  # verdict persisted, no ACK before quarantine
+    assert RemoteOwnershipStore.quarantine is real
+    assert await lab.run() == {"status": "failed", "error_code": "ARTICLE_IDENTITY_MISMATCH"}
+    assert lab.transport.calls == ["download", "fetch", "ack"]
+    assert os.listdir(lab.owner / "objects") == [] and len(os.listdir(lab.owner / "quarantine")) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_unavailable_verifier_is_not_a_terminal_verdict(lab, monkeypatch):
+    from zotero_mcp.acquisition.institutional_identity import ArticleIdentityError
+
+    def worker_timeout(*args, **kwargs):
+        raise ArticleIdentityError("ARTICLE_PDF_INVALID")  # what a worker timeout or crash maps to
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mode, "verify_article", worker_timeout)
+        assert (await lab.run()) == {"status": "failed", "error_code": "ARTICLE_PDF_INVALID"}
+    assert lab.transport.calls == ["download", "fetch"]  # no verdict, no quarantine, no ACK
+    assert (await lab.run())["status"] == "complete"
+    assert lab.transport.calls == ["download", "fetch", "ack"]
 
 
 # Zotero preflight, lock and helpers ------------------------------------------------------

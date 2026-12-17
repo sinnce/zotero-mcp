@@ -34,14 +34,14 @@ SSH_HOST = "pkb-mac"
 SSH_COMMAND = "/opt/homebrew/bin/bun /Users/owner/.local/share/pkb/bridge/remote-transfer.js"
 
 
-def ieee_pdf() -> bytes:
+def ieee_pdf(doi: str = DOI) -> bytes:
     with pymupdf.open() as doc:
         for number in range(3):
             doc.new_page().insert_text((72, 72), f"{TITLE} - synthetic page {number + 1}")
         doc.set_metadata(
             {
                 "title": TITLE,
-                "subject": "Proceedings of the IEEE;1990;78;10;" + DOI,
+                "subject": "Proceedings of the IEEE;1990;78;10;" + doi,
                 "author": "Synthetic Fixture",
             }
         )
@@ -306,3 +306,22 @@ def test_disallowed_host_is_refused_before_any_ssh_call(tmp_path):
     code, result = lab.run(job, env={"ZOTERO_VERIFIED_INSTITUTIONAL_DIRECT_HOSTS": "www.nature.com"})
     assert (code, result) == (0, {"status": "failed", "error_code": "INSTITUTIONAL_ROUTE_UNVERIFIED"})
     assert lab.invocations() == 0 and lab.calls() == [] and lab.zotero_summary()["writes"] == []
+
+
+def test_wrong_article_is_quarantined_acknowledged_and_replayed_without_ssh(tmp_path):
+    """F2: the Mac stages a different article. One browser run, ownership ACKed, nothing in Zotero."""
+    lab = Lab(tmp_path)
+    (lab.mac / "publisher.pdf").write_bytes(ieee_pdf(doi="10.1109/5.99999"))
+    job = str(uuid.uuid4())
+    lab.profile(job)
+    failed = {"status": "failed", "error_code": "ARTICLE_IDENTITY_MISMATCH"}
+    assert lab.run(job) == (0, failed)
+    (row,) = lab.journal().values()
+    assert row["dispatches"] == 1 and row["state"] == "accepted" and row["accepted_transitions"] == 1
+    assert [c["action"] for c in lab.calls()] == ["download", "fetch", "ack"]
+    invocations = lab.invocations()
+    assert lab.run(job) == (0, failed)
+    assert lab.invocations() == invocations  # the terminal verdict replays with no SSH call
+    assert lab.zotero_summary()["writes"] == []
+    assert os.listdir(lab.owner / "objects") == [] and len(os.listdir(lab.owner / "quarantine")) == 1
+    assert os.listdir(lab.owner / "partial") == [] and not (lab.owner / "ingest").exists()

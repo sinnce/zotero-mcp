@@ -239,6 +239,25 @@ class RemoteOwnershipStore:
                 return None
             return self._adopt(root, row, optional=True)
 
+    def quarantine(self, request_id: str, transfer_id: str) -> None:
+        """Move an owned object that failed identity out of ``objects/`` (idempotent).
+
+        The intent and receipt stay, so the ACK proof of durable ownership can
+        still be sent; nothing ingests from ``quarantine/``.
+        """
+        _check(_uuid(request_id) and _uuid(transfer_id), "INVALID_REQUEST")
+        with self._locked() as root:
+            row = self._pin_row(root, None, request_id)
+            _check(row is not None and row["transfer_id"] == transfer_id, "TRANSFER_NOT_FOUND")
+            name = transfer_id + ".pdf"
+            with _child(root, "objects", create=True) as objects, _child(root, "quarantine", create=True) as held:
+                if _at(objects, name) is not None:
+                    _check(_at(held, name) is None)
+                    os.rename(name, name, src_dir_fd=objects, dst_dir_fd=held)
+                    os.fsync(held)
+                    os.fsync(objects)
+                _check(_at(held, name) is not None)
+
     def lookup_transfer_id(self, request_id: str) -> str | None:
         _check(_uuid(request_id), "INVALID_REQUEST")
         with self._locked() as root:

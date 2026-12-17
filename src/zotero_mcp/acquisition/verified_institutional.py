@@ -436,6 +436,37 @@ async def _cleanup_after_expiry(bridge, store, job, receipt, expires_at):
         await asyncio.to_thread(_event, store, job, "cleanup", record)
 
 
+async def _identity_failed(bridge, store, job, verdict):
+    """Design 4: the owned PDF failed identity. Quarantine it, never ingest it, and still
+    acknowledge durable ownership to the Mac so its stage does not wait for an ACK.
+
+    The verdict is already persisted. Each step is idempotent, so a replay finishes
+    whatever a killed call left (quarantine, then the ACK if it is still pending) and
+    returns the same failure. The local v1 bridge keeps its stage unacknowledged.
+    """
+    out = {"status": "failed", "error_code": verdict["error_code"]}
+    if not getattr(bridge, "recovers_dispatch", False):
+        return out
+    rid, tid = verdict["request_id"], verdict["transfer_id"]
+    await asyncio.to_thread(store.quarantine, rid, tid)
+    binding = {"request_id": rid, "transfer_id": tid, "outcome": "accepted"}
+    prior = await asyncio.to_thread(_event, store, job, "ack")
+    if prior is not None:
+        _require(prior == binding, "STORAGE_FAILURE")
+        return out
+    ack = await bridge.ack(rid, tid, "accepted")
+    if (
+        ack.status == "acknowledged"
+        and ack.request_id == rid
+        and ack.transfer_id == tid
+        and ack.outcome == "accepted"
+    ):
+        await asyncio.to_thread(_event, store, job, "ack", binding)
+    else:
+        out["ack_pending"] = True  # The verdict stands; a replay retries only the ACK.
+    return out
+
+
 async def acquire_verified_institutional(identifier, session_name, job_id, ingest, config, bridge, zotero=None):
     """A transfer ACK certifies the owner copy; a library receipt is a separate result.
 
@@ -518,9 +549,31 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
     except _Duplicate as found:
         # Already stored once and verified: no browser, SSH download or publisher request.
         return {"status": "duplicate", "zotero_preflight": found.found}
-    receipt = await asyncio.to_thread(store.adopt, result)
-    body = await asyncio.to_thread(_read_owned, store, receipt)
-    article = await asyncio.to_thread(_verify_bytes, body, spec)
+    # A terminal negative verdict is final: a replay never re-adopts, re-reads or re-verifies.
+    verdict = await asyncio.to_thread(_event, store, job_id, "verdict")
+    if verdict is None:
+        receipt = await asyncio.to_thread(store.adopt, result)
+        body = await asyncio.to_thread(_read_owned, store, receipt)
+        try:
+            article = await asyncio.to_thread(_verify_bytes, body, spec)
+        except (ArticleIdentityError, PdfValidationError) as exc:
+            if exc.code not in TERMINAL_VERDICTS:
+                raise  # Not a verdict about these bytes (a missing parser, a worker timeout).
+            verdict = {
+                "request_id": receipt.request_id,
+                "transfer_id": receipt.transfer_id,
+                "sha256": receipt.sha256,
+                "size_bytes": receipt.size_bytes,
+                "outcome": "identity_failed",
+                "error_code": exc.code,
+            }
+            await asyncio.to_thread(_event, store, job_id, "verdict", verdict)
+    if verdict is not None:
+        _require(
+            verdict["request_id"] == result.request_id and verdict["transfer_id"] == result.transfer_id,
+            "STORAGE_FAILURE",
+        )
+        return await _identity_failed(bridge, store, job_id, verdict)
     proof = {
         "scope_sha256": scope_hash,
         "job_id": job_id,
