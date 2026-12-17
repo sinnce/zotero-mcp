@@ -31,6 +31,7 @@ from .institutional_identity import (
     verify_article,
 )
 from .institutional_library import LibraryVerificationError
+from .pdf_validation import PDF_VALIDATION_LIMIT, PdfValidationError, verify_pdf
 from .verified_bridge import VerifiedBridgeAcquisition, transfer_mode
 
 
@@ -240,6 +241,50 @@ async def _one_response(bridge, store, job, request, expected_final_url, hosts):
     return result
 
 
+# Verdicts about the bytes themselves. Anything else (a missing parser, a worker
+# timeout or crash) says nothing about the document and is never final.
+TERMINAL_VERDICTS = frozenset({"ARTICLE_IDENTITY_MISMATCH", "ARTICLE_IDENTITY_UNVERIFIED", "INVALID_PDF"})
+
+
+def _verify_bytes(body, spec):
+    """The one verifier for a new download and for a stored duplicate.
+
+    Bounded structural validation (``pdf_validation`` worker), then the enrolled
+    article identity (``institutional_identity`` worker).
+    """
+    verify_pdf(body)
+    return verify_article(body, spec["doi"], spec["title"], subject_citation=spec.get("subject_citation"))
+
+
+def _stored_verifier(spec):
+    from .ingest import ExistingPdfUnverified
+
+    def verify(body):
+        try:
+            return _verify_bytes(body, spec)
+        except (ArticleIdentityError, PdfValidationError) as exc:
+            if exc.code in TERMINAL_VERDICTS or exc.code == PDF_VALIDATION_LIMIT:
+                raise ExistingPdfUnverified(exc.code) from None
+            raise
+
+    return verify
+
+
+def _preflight(zot, spec):
+    """A verified stored PDF for the DOI (a duplicate), ``None``, or a typed refusal."""
+    from .ingest import ExistingPdfUnverified, verified_pdf_preflight
+
+    try:
+        return verified_pdf_preflight(zot, spec["doi"], _stored_verifier(spec))
+    except ExistingPdfUnverified:
+        # A stored PDF that is not verifiably this article: no publisher request, no write.
+        raise BridgeOwnershipError("EXISTING_PDF_UNVERIFIED") from None
+    except (ArticleIdentityError, PdfValidationError):
+        raise  # The local verifier itself is unavailable: its own code.
+    except Exception:
+        raise _IngestFailure("DUPLICATE_CHECK_FAILED") from None
+
+
 class _IngestFailure(Exception):
     def __init__(self, code):
         super().__init__(code)
@@ -404,7 +449,7 @@ async def acquire_verified_institutional(identifier, session_name, job_id, inges
                 except LockBusy:
                     raise BridgeOwnershipError("ZOTERO_LIBRARY_BUSY") from None
             return await _acquire(owner, spec, url, hosts, session_name, job_id, identifier, clients)
-    except (BridgeOwnershipError, ArticleIdentityError, LibraryVerificationError, _IngestFailure) as exc:
+    except (BridgeOwnershipError, ArticleIdentityError, LibraryVerificationError, _IngestFailure, PdfValidationError) as exc:
         return {"status": "failed", "error_code": exc.code}
     except (OSError, ValueError, TypeError, RecursionError):
         # Never echo a publisher response, filesystem path, API key or operator profile.
@@ -428,12 +473,7 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
             or (hasattr(store, "has_dispatched") and await asyncio.to_thread(store.has_dispatched, request.request_id))
         )
         if not started:
-            from .ingest import verified_pdf_preflight
-
-            try:
-                found = await asyncio.to_thread(verified_pdf_preflight, clients[1], spec["doi"])
-            except Exception:
-                raise _IngestFailure("DUPLICATE_CHECK_FAILED") from None
+            found = await asyncio.to_thread(_preflight, clients[1], spec)
             if found is not None:
                 # Already stored once: no browser, SSH or publisher request.
                 return {"status": "duplicate", "zotero_preflight": found}
@@ -441,9 +481,7 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
     result = await _one_response(bridge, store, job_id, request, expected_final, hosts)
     receipt = await asyncio.to_thread(store.adopt, result)
     body = await asyncio.to_thread(_read_owned, store, receipt)
-    article = await asyncio.to_thread(
-        verify_article, body, spec["doi"], spec["title"], subject_citation=spec.get("subject_citation")
-    )
+    article = await asyncio.to_thread(_verify_bytes, body, spec)
     proof = {
         "scope_sha256": scope_hash,
         "job_id": job_id,

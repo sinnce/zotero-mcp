@@ -642,6 +642,14 @@ def _declares_pdf(data):
     return "pdf" in mime or "acrobat" in mime or data.get("filename", "").lower().endswith(".pdf")
 
 
+class ExistingPdfUnverified(ValueError):
+    """A PDF is stored under the DOI's parent, but it cannot be verified as the article.
+
+    It is neither a duplicate (that needs verified bytes) nor room for a new
+    download (the one-PDF-per-parent rule would refuse a second PDF).
+    """
+
+
 def _stored_pdfs(zot, attachments):
     """Every child that is a PDF by its metadata or by its stored bytes, with those bytes.
 
@@ -652,7 +660,7 @@ def _stored_pdfs(zot, attachments):
         declared = _declares_pdf(data)
         if data.get("linkMode") not in _IMPORTED:
             if declared:
-                raise ValueError("The parent has a linked PDF")
+                raise ExistingPdfUnverified("The parent has a linked PDF")
             continue
         body = _stored_bytes(zot, data["key"])
         if declared or (body is not None and b"%PDF-" in body[:_VERIFIED_PDF_WINDOW]):
@@ -660,13 +668,17 @@ def _stored_pdfs(zot, attachments):
     return found
 
 
-def verified_pdf_preflight(zot, doi: str) -> dict | None:
-    """The stored PDF for ``doi``, read back, or ``None`` when the library has none.
+def verified_pdf_preflight(zot, doi: str, verify) -> dict | None:
+    """The verified stored PDF for ``doi``, or ``None`` when the library has no PDF for it.
 
     Any stored PDF under the DOI's parent ends an institutional request before
-    dispatch: the one-PDF-per-parent rule would refuse a second one.
-    ``provenance_note_key`` is set when the stored bytes are the ones a
-    verified transfer recorded.
+    dispatch: the one-PDF-per-parent rule would refuse a second one. It is a
+    duplicate only after ``verify(body)`` (the verifier new downloads pass)
+    accepts its stored bytes; ``verify`` returns the article proof or raises.
+    A PDF that cannot be verified (linked, missing file, more than one, or bytes
+    the verifier refuses as ``ExistingPdfUnverified``) raises
+    ``ExistingPdfUnverified``. ``provenance_note_key`` is set when the stored
+    bytes are the ones a verified transfer recorded.
     """
     parent = _duplicate(zot, doi.strip().casefold(), None)
     if parent is None:
@@ -678,7 +690,8 @@ def verified_pdf_preflight(zot, doi: str) -> dict | None:
     (data, body), *rest = pdfs
     if rest or body is None:
         # More than one PDF, or a PDF entry without a stored file: not a duplicate, a conflict.
-        raise ValueError("The parent has no single stored PDF")
+        raise ExistingPdfUnverified("The parent has no single stored PDF")
+    article = verify(body)
     digest = hashlib.sha256(body).hexdigest()
     note = provenance_note_key(parent, digest)
     return {
@@ -687,6 +700,7 @@ def verified_pdf_preflight(zot, doi: str) -> dict | None:
         "sha256": digest,
         "size_bytes": len(body),
         "provenance_note_key": note if note in notes else None,
+        "article": article,
     }
 
 

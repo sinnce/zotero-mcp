@@ -292,6 +292,26 @@ async def test_existing_pdf_ends_the_request_before_any_dispatch(lab, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored",
+    [
+        b"<html>Login</html>\n",  # an HTML login page declared as application/pdf (18 bytes)
+        pdf()[: len(pdf()) // 2],  # a damaged (truncated) PDF
+        pdf(doi="10.1109/5.99999"),  # a valid PDF of a different article
+    ],
+    ids=["html_login_page", "damaged_pdf", "different_article"],
+)
+async def test_an_existing_pdf_that_fails_verification_is_a_conflict_not_a_duplicate(lab, stored):
+    lab.zot.create_items([{"key": "PARENT01", "itemType": "journalArticle", "DOI": DOI, "title": TITLE}])
+    _stored_pdf(lab.zot, "CHILD001", stored)
+    writes = len(lab.zot.summary(DOI)["writes"])
+    result = await lab.run()
+    assert result == {"status": "failed", "error_code": "EXISTING_PDF_UNVERIFIED"}
+    assert lab.transport.calls == [] and len(lab.zot.summary(DOI)["writes"]) == writes
+    assert os.listdir(lab.owner / "requests") and not (lab.owner / "objects").exists()
+
+
+@pytest.mark.asyncio
 async def test_concurrent_job_for_the_same_doi_is_busy_before_dispatch(lab):
     held = ingest_module.exclusive_lock(
         ["verified-institutional-doi", lab.zot.endpoint, lab.zot.library_type, lab.zot.library_id, DOI]
@@ -370,6 +390,13 @@ def test_a_failed_ingest_copy_write_leaves_nothing(tmp_path):
     assert os.listdir(owner / "ingest") == []
 
 
+SPEC = {"doi": DOI, "title": TITLE, "subject_citation": CITATION}
+
+
+def NEVER(body):  # noqa: N802
+    raise AssertionError("the verifier must not run")
+
+
 def _parent_with(zot, child):
     zot.create_items([{"key": "PARENT01", "itemType": "journalArticle", "DOI": DOI, "title": TITLE}])
     zot.create_items([{"key": "CHILD001", "itemType": "attachment", "parentItem": "PARENT01", **child}])
@@ -383,8 +410,9 @@ def test_preflight_counts_an_undeclared_child_whose_bytes_are_a_pdf(tmp_path):
     data = zot._load()
     data["files"]["CHILD001"] = base64.b64encode(pdf()).decode()
     zot._save(data)
-    found = ingest_module.verified_pdf_preflight(zot, DOI.upper())
+    found = ingest_module.verified_pdf_preflight(zot, DOI.upper(), mode._stored_verifier(SPEC))
     assert found["attachment_key"] == "CHILD001" and found["sha256"] == hashlib.sha256(pdf()).hexdigest()
+    assert found["article"]["doi"] == DOI
 
 
 @pytest.mark.parametrize(
@@ -397,15 +425,15 @@ def test_preflight_counts_an_undeclared_child_whose_bytes_are_a_pdf(tmp_path):
 def test_preflight_refuses_a_pdf_it_cannot_read(tmp_path, child):
     zot = FakeZotero(tmp_path / "z.json")
     _parent_with(zot, child)
-    with pytest.raises(ValueError):
-        ingest_module.verified_pdf_preflight(zot, DOI)
+    with pytest.raises(ingest_module.ExistingPdfUnverified):
+        ingest_module.verified_pdf_preflight(zot, DOI, NEVER)
 
 
 def test_preflight_ignores_notes_and_non_pdf_children(tmp_path):
     zot = FakeZotero(tmp_path / "z.json")
     _parent_with(zot, {"linkMode": "imported_file", "contentType": "text/html", "filename": "snapshot.html"})
-    assert ingest_module.verified_pdf_preflight(zot, DOI) is None
-    assert ingest_module.verified_pdf_preflight(zot, "10.1109/other") is None
+    assert ingest_module.verified_pdf_preflight(zot, DOI, NEVER) is None
+    assert ingest_module.verified_pdf_preflight(zot, "10.1109/other", NEVER) is None
 
 
 @pytest.mark.asyncio
