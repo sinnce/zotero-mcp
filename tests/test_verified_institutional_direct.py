@@ -503,7 +503,12 @@ async def test_the_first_call_binds_the_library_even_when_it_fails_before_dispat
 
 @pytest.mark.asyncio
 async def test_an_enrolled_library_must_be_the_actual_destination(lab):
-    legacy = {"collection_key": "ABCD2345", "zotero_port": 23120, "zotero_server_id": "Abcde1234567", "storage_root": "/x"}
+    legacy = {
+        "collection_key": "ABCD2345",
+        "zotero_port": 23120,
+        "zotero_server_id": "Abcde1234567",
+        "storage_root": "/x",
+    }
     assert (await lab.run(library=legacy)) == {"status": "failed", "error_code": "ZOTERO_DESTINATION_MISMATCH"}
     elsewhere = {"endpoint": lab.zot.endpoint, "library_type": "groups", "library_id": "424242"}
     assert (await lab.run(library=elsewhere))["error_code"] == "ZOTERO_DESTINATION_MISMATCH"

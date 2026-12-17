@@ -208,10 +208,14 @@ SCENARIOS = {
     "R3_killed_after_receipt_publication": dict(kill="link:after:receipt", expect=["killed", "complete"]),
     "R4_killed_before_ack": dict(kill="before_ack", expect=["killed", "complete"]),
     "R5_ack_reply_lost": dict(faults={"ack_lost_reply": 1}, expect=["BRIDGE_UNREACHABLE", "complete"]),
-    "R6_killed_after_zotero_parent_item": dict(kill="zotero:after_create_journalArticle", expect=["killed", "complete"]),
+    "R6_killed_after_zotero_parent_item": dict(
+        kill="zotero:after_create_journalArticle", expect=["killed", "complete"]
+    ),
     "R6_killed_after_zotero_upload": dict(kill="zotero:after_upload", expect=["killed", "complete"]),
     "R6_killed_after_zotero_provenance_note": dict(kill="zotero:after_create_note", expect=["killed", "complete"]),
-    "R7_killed_after_zotero_attachment_item": dict(kill="zotero:after_create_attachment", expect=["killed", "complete"]),
+    "R7_killed_after_zotero_attachment_item": dict(
+        kill="zotero:after_create_attachment", expect=["killed", "complete"]
+    ),
 }
 
 

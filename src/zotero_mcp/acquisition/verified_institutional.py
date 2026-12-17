@@ -455,12 +455,7 @@ async def _identity_failed(bridge, store, job, verdict):
         _require(prior == binding, "STORAGE_FAILURE")
         return out
     ack = await bridge.ack(rid, tid, "accepted")
-    if (
-        ack.status == "acknowledged"
-        and ack.request_id == rid
-        and ack.transfer_id == tid
-        and ack.outcome == "accepted"
-    ):
+    if ack.status == "acknowledged" and ack.request_id == rid and ack.transfer_id == tid and ack.outcome == "accepted":
         await asyncio.to_thread(_event, store, job, "ack", binding)
     else:
         out["ack_pending"] = True  # The verdict stands; a replay retries only the ACK.
@@ -508,7 +503,13 @@ async def acquire_verified_institutional(identifier, session_name, job_id, inges
             except LockBusy:
                 raise BridgeOwnershipError("ZOTERO_LIBRARY_BUSY") from None
             return await _acquire(owner, spec, url, hosts, session_name, job_id, identifier, clients, ingest)
-    except (BridgeOwnershipError, ArticleIdentityError, LibraryVerificationError, _IngestFailure, PdfValidationError) as exc:
+    except (
+        BridgeOwnershipError,
+        ArticleIdentityError,
+        LibraryVerificationError,
+        _IngestFailure,
+        PdfValidationError,
+    ) as exc:
         return {"status": "failed", "error_code": exc.code}
     except (OSError, ValueError, TypeError, RecursionError):
         # Never echo a publisher response, filesystem path, API key or operator profile.
