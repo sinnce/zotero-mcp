@@ -421,6 +421,10 @@ def cleanup(rid, tid):
 
 def main():
     argv = sys.argv[1:]
+    # Every invocation is recorded at entry, before argv or request validation,
+    # so "zero SSH calls" also covers calls the program would have refused.
+    with open(path("invocations.jsonl"), "a") as handle:
+        handle.write(json.dumps({"pid": os.getpid(), "argc": len(argv)}) + "\n")
     expected_tail = ["--", os.environ["FAKE_SSH_HOST"], os.environ["FAKE_SSH_COMMAND"]]
     if argv[:4] != ["-T", "-o", "BatchMode=yes", "-o"] or argv[-3:] != expected_tail or argv.count("--") != 1:
         sys.stderr.write("fake ssh: unexpected argv\n")

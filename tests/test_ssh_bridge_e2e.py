@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -148,6 +149,11 @@ class Lab:
         path = self.mac / "calls.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
+    def invocations(self):
+        """Every start of the fake ssh, recorded before any validation."""
+        path = self.mac / "invocations.jsonl"
+        return len(path.read_text().splitlines()) if path.exists() else 0
+
     def journal(self):
         return json.loads((self.mac / "journal.json").read_text())
 
@@ -160,31 +166,52 @@ class Lab:
         return FakeZotero(self.zotero).summary(DOI)
 
 
-def _until_complete(lab, job, first):
+def _outcome(attempt):
+    code, result = attempt
+    if code == -9:
+        return "killed"
+    assert code == 0 and result is not None, attempt
+    return "complete" if result["status"] == "complete" else result.get("error_code")
+
+
+def _until_complete(lab, job, first, expect):
+    """Retry until complete; every attempt's outcome must follow ``expect`` exactly.
+
+    ``expect`` lists outcomes in order ("killed", "complete" or an error code); a
+    trailing ``+`` allows one or more repeats of that outcome (polling).
+    """
     attempts = [first]
-    while attempts[-1][1] is None or attempts[-1][1]["status"] != "complete":
+    while _outcome(attempts[-1]) != "complete":
         assert len(attempts) <= 12, attempts
-        if attempts[-1][1] and attempts[-1][1].get("error_code") == "TRANSFER_NOT_READY":
+        if _outcome(attempts[-1]) == "TRANSFER_NOT_READY":
             time.sleep(1)  # the Mac write still holds the session; poll, never re-dispatch
         attempts.append(lab.run(job))
+    outcomes = [_outcome(a) for a in attempts]
+    pattern = "".join(f"(?:{re.escape(e[:-1])},)+" if e.endswith("+") else f"{re.escape(e)}," for e in expect)
+    assert re.fullmatch(pattern, "".join(o + "," for o in outcomes)), (outcomes, expect)
     return attempts
 
 
-# Kill points (design 4, "Recovery"): where the first attempt dies or fails.
+# Kill points (design 4, "Recovery"): where the first attempt dies or fails, and the
+# exact outcome of every attempt until the job completes.
 SCENARIOS = {
-    "none": dict(),
-    "R1_download_reply_lost": dict(faults={"download_hang_after_stage": 1}),
+    "none": dict(expect=["complete"]),
+    "R1_download_reply_lost": dict(faults={"download_hang_after_stage": 1}, expect=["TIMEOUT", "complete"]),
     "R1_channel_lost_while_mac_still_writing": dict(
-        faults={"download_detach_while_writing": 1}, env={"FAKE_MAC_WRITE_DELAY_S": "9"}, polls=True
+        faults={"download_detach_while_writing": 1},
+        env={"FAKE_MAC_WRITE_DELAY_S": "9"},
+        expect=["TIMEOUT", "TRANSFER_NOT_READY+", "complete"],
     ),
-    "R2_killed_mid_fetch": dict(kill="mid_fetch"),
-    "R2_channel_drop_mid_fetch": dict(faults={"fetch_truncate": 1}),
-    "R4_killed_before_ack": dict(kill="before_ack"),
-    "R5_ack_reply_lost": dict(faults={"ack_lost_reply": 1}),
-    "R6_killed_after_zotero_parent_item": dict(kill="zotero:after_create_journalArticle"),
-    "R6_killed_after_zotero_upload": dict(kill="zotero:after_upload"),
-    "R6_killed_after_zotero_provenance_note": dict(kill="zotero:after_create_note"),
-    "R7_killed_after_zotero_attachment_item": dict(kill="zotero:after_create_attachment"),
+    "R2_killed_mid_fetch": dict(kill="mid_fetch", expect=["killed", "complete"]),
+    "R2_channel_drop_mid_fetch": dict(faults={"fetch_truncate": 1}, expect=["BRIDGE_UNREACHABLE", "complete"]),
+    "R3_killed_before_receipt_link": dict(kill="link:before:receipt", expect=["killed", "complete"]),
+    "R3_killed_after_receipt_publication": dict(kill="link:after:receipt", expect=["killed", "complete"]),
+    "R4_killed_before_ack": dict(kill="before_ack", expect=["killed", "complete"]),
+    "R5_ack_reply_lost": dict(faults={"ack_lost_reply": 1}, expect=["BRIDGE_UNREACHABLE", "complete"]),
+    "R6_killed_after_zotero_parent_item": dict(kill="zotero:after_create_journalArticle", expect=["killed", "complete"]),
+    "R6_killed_after_zotero_upload": dict(kill="zotero:after_upload", expect=["killed", "complete"]),
+    "R6_killed_after_zotero_provenance_note": dict(kill="zotero:after_create_note", expect=["killed", "complete"]),
+    "R7_killed_after_zotero_attachment_item": dict(kill="zotero:after_create_attachment", expect=["killed", "complete"]),
 }
 
 
@@ -200,20 +227,16 @@ def test_institutional_doi_is_stored_exactly_once_across_kill_points(tmp_path, s
     first = lab.run(job, kill=spec.get("kill"))
     if spec.get("kill"):
         assert first[0] == -9, first  # the child really died at the kill point
-    elif scenario != "none":
-        assert first[1]["status"] == "failed", first
-    attempts = _until_complete(lab, job, first)
+    attempts = _until_complete(lab, job, first, spec["expect"])
     done = attempts[-1][1]
-    if spec.get("polls"):
-        assert first[1]["error_code"] == "TIMEOUT"
-        assert any(a[1] and a[1].get("error_code") == "TRANSFER_NOT_READY" for a in attempts), attempts
     sha = hashlib.sha256(lab.body).hexdigest()
 
-    # The second run of the same job is a pure replay: no dispatch, no fetch, no write.
+    # The second run of the same job is a pure replay: no SSH invocation at all, no write.
     calls_before = len(lab.calls())
+    invocations_before = lab.invocations()
     writes_before = len(lab.zotero_summary()["writes"])
     assert lab.run(job) == (0, done)
-    assert [c["action"] for c in lab.calls()[calls_before:]] == []
+    assert lab.invocations() == invocations_before
     assert len(lab.zotero_summary()["writes"]) == writes_before
 
     # A new job for the same DOI stops at the Zotero preflight: 0 SSH calls.
@@ -223,7 +246,7 @@ def test_institutional_doi_is_stored_exactly_once_across_kill_points(tmp_path, s
     assert code == 0 and dup["status"] == "duplicate", dup
     assert dup["zotero_preflight"]["sha256"] == sha
     assert dup["zotero_preflight"]["provenance_note_key"] == done["library_receipt"]["zotero_provenance_note_key"]
-    assert len(lab.calls()) == calls_before
+    assert lab.invocations() == invocations_before and len(lab.calls()) == calls_before
 
     # Exactly once: 1 item, 1 PDF (the verified bytes, deterministic name), 1 provenance note.
     zot = lab.zotero_summary()
@@ -282,4 +305,4 @@ def test_disallowed_host_is_refused_before_any_ssh_call(tmp_path):
     lab.profile(job)
     code, result = lab.run(job, env={"ZOTERO_VERIFIED_INSTITUTIONAL_DIRECT_HOSTS": "www.nature.com"})
     assert (code, result) == (0, {"status": "failed", "error_code": "INSTITUTIONAL_ROUTE_UNVERIFIED"})
-    assert lab.calls() == [] and lab.zotero_summary()["writes"] == []
+    assert lab.invocations() == 0 and lab.calls() == [] and lab.zotero_summary()["writes"] == []

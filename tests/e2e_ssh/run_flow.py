@@ -48,6 +48,23 @@ def _install_kill_points():
 
     ssh_bridge_client.SshTransport.fetch = fetch
     ssh_bridge_client.SshTransport.ack = ack
+
+    # "link:<when>:<record>": SIGKILL on one side of the os.link that publishes
+    # an owner record; link:after:receipt is R3 (receipt published, nothing after).
+    kill = os.environ.get("E2E_KILL", "")
+    if kill.startswith("link:"):
+        _, when, record = kill.split(":")
+        real_link = os.link
+
+        def link(src, dst, **kwargs):
+            hit = isinstance(src, str) and src.endswith(f".{record}.part")
+            if hit and when == "before":
+                _die_once(kill)
+            real_link(src, dst, **kwargs)
+            if hit and when == "after":
+                _die_once(kill)
+
+        os.link = link
     offset = float(os.environ.get("E2E_CLOCK_OFFSET_S", "0"))
     if offset:
         real = verified_institutional._utcnow

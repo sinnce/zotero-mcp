@@ -323,24 +323,38 @@ def test_provenance_note_is_keyed_by_parent_and_digest(tmp_path):
     assert other != key and zot.summary(DOI)["notes"] == 2
 
 
+def _stored_pdf(zot, key, body):
+    import base64
+
+    zot.create_items(
+        [
+            {
+                "key": key,
+                "itemType": "attachment",
+                "parentItem": "PARENT01",
+                "linkMode": "imported_file",
+                "contentType": "application/pdf",
+                "filename": key + ".pdf",
+            }
+        ]
+    )
+    data = zot._load()
+    data["files"][key] = base64.b64encode(body).decode()
+    zot._save(data)
+
+
 def test_single_pdf_readback_refuses_a_second_pdf(tmp_path):
     zot = FakeZotero(tmp_path / "z.json")
     zot.create_items([{"key": "PARENT01", "itemType": "journalArticle", "DOI": DOI, "title": TITLE}])
-    for key in ("PDFAAAAA", "PDFBBBBB"):
-        zot.create_items(
-            [
-                {
-                    "key": key,
-                    "itemType": "attachment",
-                    "parentItem": "PARENT01",
-                    "linkMode": "imported_file",
-                    "contentType": "application/pdf",
-                    "filename": key + ".pdf",
-                }
-            ]
-        )
-    with pytest.raises(ValueError):
-        ingest_module.single_pdf_readback(zot, "PARENT01", "PDFAAAAA", "0" * 64, 1)
+    body = pdf()
+    digest = hashlib.sha256(body).hexdigest()
+    _stored_pdf(zot, "PDFAAAAA", body)
+    # Control: the one verified PDF with its real bytes and digest reads back.
+    ingest_module.single_pdf_readback(zot, "PARENT01", "PDFAAAAA", digest, len(body))
+    # A second, otherwise valid PDF is the only change; the same call must now refuse.
+    _stored_pdf(zot, "PDFBBBBB", pdf(doi="10.1109/5.99999"))
+    with pytest.raises(ValueError, match="exactly the one verified PDF"):
+        ingest_module.single_pdf_readback(zot, "PARENT01", "PDFAAAAA", digest, len(body))
 
 
 def test_a_failed_ingest_copy_write_leaves_nothing(tmp_path):
