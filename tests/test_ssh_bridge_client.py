@@ -405,6 +405,83 @@ def test_session_busy_is_not_recorded_and_retries_through_lookup(owner):
     assert transport.calls == ["download", "lookup", "download"]
 
 
+def test_two_callers_on_one_host_never_both_send_download(owner):
+    """Review P1 interleaving: caller A's download is slow to reach the Mac; caller B
+    (another process: its own store object) must not see A's claim, ask lookup, read
+    absent/free and send a second download for the same request."""
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+    transport = Transport()
+
+    def slow_then_lost(payload):
+        entered.set()
+        assert release.wait(10)
+        raise SshTransportError("TIMEOUT")  # the browser ran and failed before staging; no reply
+
+    transport.downloads.append(slow_then_lost)
+    transport.lookups.append(lambda p: {"request_id": p["request_id"], "state": "absent", "session_lock": "free"})
+    bridge_a, _ = bridge_for(owner, transport)
+    bridge_b, _ = bridge_for(owner, transport)
+    req = request()
+    outcome = {}
+    thread = threading.Thread(target=lambda: outcome.setdefault("a", bridge_a.download_sync(req)))
+    thread.start()
+    assert entered.wait(10)
+    hooks = []
+    with pytest.raises(BridgeOwnershipError) as caught:
+        bridge_b.download_sync(req, before_dispatch=lambda: hooks.append("b"))
+    assert caught.value.code == "BRIDGE_REQUEST_BUSY"
+    assert transport.calls == ["download"] and hooks == []
+    release.set()
+    thread.join(10)
+    assert outcome["a"].error_code == "TIMEOUT"
+    # After A, B asks lookup; the Mac row shows A's failed run, so B never re-drives the browser.
+    transport.lookups[:] = [lambda p: {"request_id": p["request_id"], "state": "writing", "session_lock": "free"}]
+    assert bridge_b.download_sync(req).error_code == DISPATCH_UNCERTAIN
+    assert transport.calls == ["download", "lookup"]
+
+
+def test_the_pre_dispatch_hook_runs_before_every_browser_dispatch_only(owner):
+    transport = Transport()
+    transport.downloads += [SshTransportError("SESSION_BUSY"), complete]
+    transport.lookups.append(lambda p: {"request_id": p["request_id"], "state": "absent", "session_lock": "free"})
+    bridge, _ = bridge_for(owner, transport)
+    req = request()
+    hooks = []
+
+    def hook():
+        hooks.append(list(transport.calls))
+
+    assert bridge.download_sync(req, before_dispatch=hook).error_code == "SESSION_BUSY"
+    assert bridge.download_sync(req, before_dispatch=hook).status == "complete"
+    assert hooks == [[], ["download", "lookup"]]  # before the first download and before the re-dispatch
+    assert bridge.download_sync(req, before_dispatch=hook).status == "complete" and len(hooks) == 2
+
+    def refuse():
+        raise RuntimeError("stop")
+
+    other = request()
+    with pytest.raises(RuntimeError):
+        bridge.download_sync(other, before_dispatch=refuse)
+    assert transport.calls == ["download", "lookup", "download"]
+
+
+def test_a_failed_lookup_is_not_cached(owner):
+    transport = Transport()
+    transport.downloads.append(SshTransportError("TIMEOUT"))
+    transport.lookups += [
+        SshTransportError("STORAGE_FAILURE"),
+        lambda p: {"request_id": p["request_id"], "state": "staged", "response": complete(p)},
+    ]
+    bridge, _ = bridge_for(owner, transport)
+    req = request()
+    assert bridge.download_sync(req).error_code == "TIMEOUT"
+    assert bridge.download_sync(req).error_code == "STORAGE_FAILURE"
+    assert bridge.download_sync(req).status == "complete"
+    assert transport.calls == ["download", "lookup", "lookup"]
+
+
 def test_request_with_another_timeout_is_refused_before_ssh(owner):
     transport = Transport()
     bridge, _ = bridge_for(owner, transport)

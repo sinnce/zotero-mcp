@@ -458,8 +458,22 @@ class SshBridge:
     ``download`` is idempotent per request ID. Its first call records a
     dispatch claim before SSH; any later call without a recorded answer asks
     ``lookup`` and dispatches again only if the row is absent and the session
-    lock is free (no browser ran for it). A complete reply or a remote refusal
-    is recorded as the answer; a transport failure or timeout is not.
+    lock is free (no browser ran for it). A complete reply, a remote refusal or
+    a definite lookup verdict is recorded as the answer; a transport failure,
+    a timeout or any failed lookup is not.
+
+    The whole decision and the SSH call it leads to run under the owner
+    store's per-request lock, so two callers on this host never both send
+    ``download`` for one request ID. ``before_dispatch`` runs inside that lock
+    immediately before every ``download`` that can start a browser (the first
+    dispatch and a recovery from an absent row), never before a browser-free
+    recovery; it may raise to stop the dispatch.
+
+    Tracked limit: the lock is local. Several Linux hosts sharing one Mac, or a
+    late ``download`` that reaches the Mac after this host gave up on it and a
+    retry saw ``absent``/``free``, can still charge a second browser run within
+    the producer's budget. Closing that needs a producer-side create-only
+    download (reserve the row only when none exists).
     """
 
     configured = True
@@ -470,10 +484,12 @@ class SshBridge:
         self.transport = transport
         self.store = store
 
-    async def download(self, request: BridgeDownloadRequest) -> BridgeDownloadResult:
+    async def download(
+        self, request: BridgeDownloadRequest, before_dispatch: Callable[[], None] | None = None
+    ) -> BridgeDownloadResult:
         import asyncio
 
-        return await asyncio.to_thread(self.download_sync, request)
+        return await asyncio.to_thread(self.download_sync, request, before_dispatch)
 
     async def ack(self, request_id: str, transfer_id: str, outcome: str) -> BridgeAckResult:
         import asyncio
@@ -485,9 +501,15 @@ class SshBridge:
 
         return await asyncio.to_thread(self.transport.cleanup, request_id, transfer_id)
 
+    def answered(self, request_id: str) -> bool:
+        """True once a final answer for the request is recorded (it never changes again)."""
+        return self.store.dispatch_record(request_id, "answer") is not None
+
     # Synchronous core ------------------------------------------------------
 
-    def download_sync(self, request: BridgeDownloadRequest) -> BridgeDownloadResult:
+    def download_sync(
+        self, request: BridgeDownloadRequest, before_dispatch: Callable[[], None] | None = None
+    ) -> BridgeDownloadResult:
         payload = bridge_request_payload(request)
         refused = bridge_policy.request_error(payload)
         rid = request.request_id
@@ -495,34 +517,40 @@ class SshBridge:
             return _failed(refused or "INVALID_REQUEST", rid if isinstance(rid, str) else None)
         domains = [d.lower() for d in payload["allowed_domains"]]
         payload["allowed_domains"] = domains
-        saved = self.store.dispatch_record(rid, "answer")
-        if saved is not None:
-            return self._answer(saved, rid, domains)
-        claim = {"request_id": rid, "nonce": str(uuid.uuid4())}
-        if self.store.dispatch_record(rid, "claim", claim) == claim:
-            reply = self._dispatch(payload, domains)
-        else:
-            reply = self._recover(payload, domains)
-        if reply.status == "complete":
-            envelope = {
-                "contract_version": reply.contract_version,
-                "request_id": reply.request_id,
-                "status": "complete",
-                "auth_state": "ready",
-                "transfer_id": reply.transfer_id,
-                "file_path": reply.file_path,
-                "sha256": reply.sha256,
-                "size_bytes": reply.size_bytes,
-                "content_type": reply.content_type,
-                "final_url": reply.final_url,
-                "expires_at": reply.expires_at,
-                "ack_required": True,
-                "error_code": None,
-            }
-            self.store.dispatch_record(rid, "answer", {"response": envelope})
-        elif reply.error_code not in TRANSIENT:
-            self.store.dispatch_record(rid, "answer", {"error_code": reply.error_code})
-        return reply
+        with self.store.request_lock(rid):
+            saved = self.store.dispatch_record(rid, "answer")
+            if saved is not None:
+                return self._answer(saved, rid, domains)
+            if self.store.dispatch_record(rid, "claim") is None:
+                if before_dispatch is not None:
+                    before_dispatch()
+                claim = {"request_id": rid, "nonce": str(uuid.uuid4())}
+                if self.store.dispatch_record(rid, "claim", claim) == claim:
+                    reply, final = self._dispatch(payload, domains)
+                else:  # Another process recorded a claim first: ask, never dispatch blind.
+                    reply, final = self._recover(payload, domains, before_dispatch)
+            else:
+                reply, final = self._recover(payload, domains, before_dispatch)
+            if reply.status == "complete":
+                envelope = {
+                    "contract_version": reply.contract_version,
+                    "request_id": reply.request_id,
+                    "status": "complete",
+                    "auth_state": "ready",
+                    "transfer_id": reply.transfer_id,
+                    "file_path": reply.file_path,
+                    "sha256": reply.sha256,
+                    "size_bytes": reply.size_bytes,
+                    "content_type": reply.content_type,
+                    "final_url": reply.final_url,
+                    "expires_at": reply.expires_at,
+                    "ack_required": True,
+                    "error_code": None,
+                }
+                self.store.dispatch_record(rid, "answer", {"response": envelope})
+            elif final:
+                self.store.dispatch_record(rid, "answer", {"error_code": reply.error_code})
+            return reply
 
     def _answer(self, saved: dict, rid: str, domains: list[str]) -> BridgeDownloadResult:
         if set(saved) == {"error_code"} and isinstance(saved["error_code"], str):
@@ -532,37 +560,47 @@ class SshBridge:
             raise BridgeOwnershipError("STORAGE_FAILURE")
         return result
 
-    def _dispatch(self, payload: dict, domains: list[str]) -> BridgeDownloadResult:
+    def _dispatch(self, payload: dict, domains: list[str]) -> tuple[BridgeDownloadResult, bool]:
+        """One ``download``; returns the reply and whether it is the request's final answer."""
         rid = payload["request_id"]
         try:
             envelope = self.transport.download(payload)
         except SshTransportError as exc:
-            return _failed(exc.code, rid)
-        return parse_complete(envelope, rid, domains) or _failed(BRIDGE_RESPONSE_INVALID, rid)
+            return _failed(exc.code, rid), exc.code not in TRANSIENT
+        result = parse_complete(envelope, rid, domains)
+        return (result, True) if result is not None else (_failed(BRIDGE_RESPONSE_INVALID, rid), False)
 
-    def _recover(self, payload: dict, domains: list[str]) -> BridgeDownloadResult:
+    def _recover(
+        self, payload: dict, domains: list[str], before_dispatch: Callable[[], None] | None
+    ) -> tuple[BridgeDownloadResult, bool]:
         rid = payload["request_id"]
         try:
             row = self.transport.lookup(payload)
         except SshTransportError as exc:
-            return _failed(exc.code, rid)
+            # Nothing is known about the row (a lost reply, a busy or briefly
+            # failing producer store): never a final answer.
+            return _failed(exc.code, rid), False
         state = row["state"]
         if state == "staged":
-            return parse_complete(row["response"], rid, domains) or _failed(BRIDGE_RESPONSE_INVALID, rid)
+            result = parse_complete(row["response"], rid, domains)
+            return (result, True) if result is not None else (_failed(BRIDGE_RESPONSE_INVALID, rid), False)
         if state == "absent":
             # No row: no browser ran for this request. Dispatch only while no
-            # other process holds the session.
+            # other process holds the session, and only after the caller's
+            # pre-dispatch check (a fresh DOI preflight) passes.
             if row["session_lock"] == "free":
+                if before_dispatch is not None:
+                    before_dispatch()
                 return self._dispatch(payload, domains)
-            return _failed("TRANSFER_NOT_READY", rid)
+            return _failed("TRANSFER_NOT_READY", rid), False
         if state in ("reserved", "writing"):
             if row["session_lock"] == "held":
-                return _failed("TRANSFER_NOT_READY", rid)
-            return _failed(DISPATCH_UNCERTAIN, rid)
+                return _failed("TRANSFER_NOT_READY", rid), False
+            return _failed(DISPATCH_UNCERTAIN, rid), True
         if state == "expired":
-            return _failed("TRANSFER_EXPIRED", rid)
+            return _failed("TRANSFER_EXPIRED", rid), True
         # accepted or rejected without a recorded answer: another consumer acknowledged it.
-        return _failed("ACK_CONFLICT", rid)
+        return _failed("ACK_CONFLICT", rid), True
 
     def ack_sync(self, request_id: str, transfer_id: str, outcome: str) -> BridgeAckResult:
         if outcome != "accepted":

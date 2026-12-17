@@ -50,6 +50,8 @@ class Transport:
         self.final_url = FINAL
         self.calls = []
         self.cleanups = []
+        self.download_errors = []  # queued SshTransportError codes for the next downloads
+        self.lookups = []  # queued lookup replies (dict merged into the reply, or an error code)
         self.config = SimpleNamespace(fetch_deadline=30)
         self.transfer = str(uuid.uuid4())
         self.expires = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat(timespec="milliseconds")
@@ -59,6 +61,11 @@ class Transport:
         self.calls.append("download")
         assert payload["candidate_url"] == LANDING and payload["allowed_domains"] == ["ieeexplore.ieee.org"]
         assert payload["timeout_ms"] == 60000
+        if self.download_errors:
+            raise ssh_bridge_client.SshTransportError(self.download_errors.pop(0))
+        return self.envelope(payload)
+
+    def envelope(self, payload):
         return {
             "contract_version": "2.0.0",
             "request_id": payload["request_id"],
@@ -76,7 +83,15 @@ class Transport:
         }
 
     def lookup(self, payload):
-        raise AssertionError("no lookup expected")
+        self.calls.append("lookup")
+        assert self.lookups, "no lookup expected"
+        reply = self.lookups.pop(0)
+        if isinstance(reply, str):
+            raise ssh_bridge_client.SshTransportError(reply)
+        reply = {"request_id": payload["request_id"], **reply}
+        if reply["state"] == "staged":
+            reply["response"] = self.envelope(payload)
+        return reply
 
     def fetch(self, row, write, deadline_s=None):
         self.calls.append("fetch")
@@ -309,6 +324,53 @@ async def test_an_existing_pdf_that_fails_verification_is_a_conflict_not_a_dupli
     assert result == {"status": "failed", "error_code": "EXISTING_PDF_UNVERIFIED"}
     assert lab.transport.calls == [] and len(lab.zot.summary(DOI)["writes"]) == writes
     assert os.listdir(lab.owner / "requests") and not (lab.owner / "objects").exists()
+
+
+def _store_elsewhere(lab, tmp_path, body=None):
+    other = tmp_path / "other.pdf"
+    other.write_bytes(body or pdf())
+    stored = ingest_module.ingest_paper(lab.zot, lab.zot, title=TITLE, doi=DOI, file_path=other, artifact_type="pdf")
+    assert stored.attachment_status == "stored"
+    return stored
+
+
+@pytest.mark.asyncio
+async def test_a_recorded_claim_never_skips_the_preflight_before_a_new_dispatch(lab, tmp_path):
+    """Review P1: job A's claim got SESSION_BUSY (no Mac row); job B then stored the DOI."""
+    lab.transport.download_errors.append("SESSION_BUSY")
+    assert await lab.run() == {"status": "failed", "error_code": "SESSION_BUSY"}
+    stored = _store_elsewhere(lab, tmp_path)
+    writes = len(lab.zot.summary(DOI)["writes"])
+    lab.transport.lookups.append({"state": "absent", "session_lock": "free"})
+    result = await lab.run()
+    assert result["status"] == "duplicate" and result["zotero_preflight"]["item_key"] == stored.item_key
+    assert lab.transport.calls == ["download", "lookup"]  # lookup is browser-free; no second download
+    assert len(lab.zot.summary(DOI)["writes"]) == writes
+
+
+@pytest.mark.asyncio
+async def test_recovering_a_staged_transfer_needs_no_preflight(lab, tmp_path, monkeypatch):
+    lab.transport.download_errors.append("TIMEOUT")  # the Mac staged it; the reply was lost
+    assert (await lab.run())["error_code"] == "TIMEOUT"
+    _store_elsewhere(lab, tmp_path)  # the same verified bytes arrive by another path meanwhile
+    checks = []
+    real = mode._preflight
+    monkeypatch.setattr(mode, "_preflight", lambda *a: checks.append(1) or real(*a))
+    lab.transport.lookups.append({"state": "staged"})
+    result = await lab.run()
+    assert result["status"] == "complete", result
+    assert checks == [] and lab.transport.calls == ["download", "lookup", "fetch", "ack"]
+    assert lab.zot.summary(DOI)["pdfs"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_lookup_is_never_recorded_as_the_answer(lab):
+    lab.transport.download_errors.append("TIMEOUT")
+    lab.transport.lookups += ["STORAGE_FAILURE", {"state": "staged"}]
+    assert (await lab.run())["error_code"] == "TIMEOUT"
+    assert (await lab.run()) == {"status": "failed", "error_code": "STORAGE_FAILURE"}
+    assert (await lab.run())["status"] == "complete"
+    assert lab.transport.calls == ["download", "lookup", "lookup", "fetch", "ack"]
 
 
 @pytest.mark.asyncio

@@ -34,6 +34,7 @@ from .bridge_ownership import (
     _clean_partial,
     _hash,
     _pdf,
+    _private,
     _proof,
     _publish,
     _root,
@@ -133,6 +134,34 @@ class RemoteOwnershipStore:
 
     def has_dispatched(self, request_id: str) -> bool:
         return self.dispatch_record(request_id, "claim") is not None
+
+    @contextmanager
+    def request_lock(self, request_id: str) -> Iterator[None]:
+        """One caller per request ID on this host, across threads and processes.
+
+        Held from the dispatch/recovery decision through the SSH call it leads
+        to. Contention raises ``BRIDGE_REQUEST_BUSY`` at once (a download can
+        take a minute); nothing is recorded, so a retry decides afresh. The
+        lock dies with its process, never with a still-running remote.
+        """
+        _check(_uuid(request_id), "INVALID_REQUEST")
+        try:
+            with _root(self.owner_root) as root, _child(root, "locks", create=True) as locks:
+                flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+                fd = os.open(request_id + ".lock", flags, 0o600, dir_fd=locks)
+        except BridgeOwnershipError:
+            raise
+        except OSError:
+            raise BridgeOwnershipError() from None
+        try:
+            _private(os.fstat(fd))
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise BridgeOwnershipError("BRIDGE_REQUEST_BUSY") from None
+            yield
+        finally:
+            os.close(fd)  # closing the descriptor releases the lock
 
     # Rows --------------------------------------------------------------------
 

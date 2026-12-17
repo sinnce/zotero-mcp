@@ -205,25 +205,33 @@ def _read_owned(store, receipt):
         return body
 
 
-async def _one_response(bridge, store, job, request, expected_final_url, hosts):
+async def _one_response(bridge, store, job, request, expected_final_url, hosts, before_dispatch):
+    """The request's one recorded response; ``before_dispatch`` runs before any browser work."""
     saved = await asyncio.to_thread(_event, store, job, "response")
     if saved is None:
         recovers = getattr(bridge, "recovers_dispatch", False)
-        if not recovers:
+        if recovers:
+            # The SSH bridge keeps its own per-request claim and lock: after a lost
+            # reply it asks lookup, and dispatches again only for an absent row,
+            # running ``before_dispatch`` first; a staged recovery skips it.
+            reply = await bridge.download(request, before_dispatch=before_dispatch)
+        else:
+            # A recorded claim without a response may already have run the browser.
+            _require(await asyncio.to_thread(_event, store, job, "dispatch") is None, "BRIDGE_DISPATCH_UNCERTAIN")
+            await asyncio.to_thread(before_dispatch)
             # Reserve before transport. A lost reply cannot authorize a second browser download.
             claim = {"request_id": request.request_id, "nonce": str(uuid.uuid4())}
             winner = await asyncio.to_thread(_event, store, job, "dispatch", claim)
             _require(winner == claim, "BRIDGE_DISPATCH_UNCERTAIN")
-        # The SSH bridge keeps its own per-request claim: after a lost reply it
-        # asks lookup, and dispatches again only for an absent row.
-        reply = await bridge.download(request)
+            reply = await bridge.download(request)
         if reply.status == "complete":
             saved = asdict(reply)
             saved.pop("message")
         else:
             code = reply.error_code or "BRIDGE_RESPONSE_INVALID"
-            if recovers and code in bridge.transient_codes:
-                # Nothing is known about the remote row yet: never record it as the answer.
+            if recovers and not await asyncio.to_thread(bridge.answered, request.request_id):
+                # The bridge recorded no final answer (nothing is known about the
+                # remote row yet): never record this failure as the job's answer.
                 raise BridgeOwnershipError(code)
             saved = {"error_code": code}
         await asyncio.to_thread(_event, store, job, "response", saved)
@@ -283,6 +291,14 @@ def _preflight(zot, spec):
         raise  # The local verifier itself is unavailable: its own code.
     except Exception:
         raise _IngestFailure("DUPLICATE_CHECK_FAILED") from None
+
+
+class _Duplicate(Exception):
+    """The pre-dispatch preflight found the DOI's verified PDF: stop before any dispatch."""
+
+    def __init__(self, found):
+        super().__init__("duplicate")
+        self.found = found
 
 
 class _IngestFailure(Exception):
@@ -466,19 +482,22 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
     request = BridgeDownloadRequest(spec["doi"], url, session_name, allowed_domains=hosts)
     binding = await asyncio.to_thread(bind_candidates, store, identity, [(request, job_id, "institutional", "")], None)
     request.request_id = binding["candidates"][0]["request_id"]
-    if clients is not None:
-        started = (
-            await asyncio.to_thread(_event, store, job_id, "response") is not None
-            or await asyncio.to_thread(_event, store, job_id, "dispatch") is not None
-            or (hasattr(store, "has_dispatched") and await asyncio.to_thread(store.has_dispatched, request.request_id))
-        )
-        if not started:
-            found = await asyncio.to_thread(_preflight, clients[1], spec)
-            if found is not None:
-                # Already stored once: no browser, SSH or publisher request.
-                return {"status": "duplicate", "zotero_preflight": found}
+
+    def before_dispatch():
+        # A fresh DOI preflight, under the per-DOI lock, immediately before any
+        # operation that can start browser work (never cached from an earlier call).
+        if clients is None:
+            return
+        found = _preflight(clients[1], spec)
+        if found is not None:
+            raise _Duplicate(found)
+
     expected_final = spec["expected_final_url"] if direct else request.candidate_url
-    result = await _one_response(bridge, store, job_id, request, expected_final, hosts)
+    try:
+        result = await _one_response(bridge, store, job_id, request, expected_final, hosts, before_dispatch)
+    except _Duplicate as found:
+        # Already stored once and verified: no browser, SSH download or publisher request.
+        return {"status": "duplicate", "zotero_preflight": found.found}
     receipt = await asyncio.to_thread(store.adopt, result)
     body = await asyncio.to_thread(_read_owned, store, receipt)
     article = await asyncio.to_thread(_verify_bytes, body, spec)
