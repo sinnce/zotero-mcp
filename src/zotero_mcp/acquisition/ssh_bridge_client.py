@@ -39,6 +39,7 @@ TRANSPORT = "pkb-bridge-ssh/2.1"
 REMOTE_TIMEOUT_MS = 60000
 MAX_LINE = 64 * 1024
 MAX_INPUT = 64 * 1024
+MAX_FILE_PATH = 1024  # the Mac stage path; an answer record holds at most 16 KiB
 _BLOCK = 64 * 1024
 _REMOTE_ERRORS = frozenset({"RECEIPT_MISMATCH", "ACK_REQUIRED", "TRANSFER_NOT_READY", "RECOVERY_REQUIRED"})
 KNOWN_ERRORS = frozenset(_ERROR_DETAILS) | _REMOTE_ERRORS
@@ -124,10 +125,35 @@ class SshConfig:
             "ServerAliveInterval=15",
             "-o",
             "ServerAliveCountMax=2",
+            # The Mac is only semi-trusted: no agent, X11 or port forwarding, no
+            # local command and no shared (possibly forwarding) master connection.
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ForwardX11=no",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "PermitLocalCommand=no",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPath=none",
             "--",
             self.host,
             self.command,
         ]
+
+
+# What ssh needs to find its configuration, keys and local agent. API keys,
+# bridge tokens and the rest of the MCP environment never reach it.
+_SSH_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK")
+
+
+def _ssh_env() -> dict:
+    env = {key: os.environ[key] for key in _SSH_ENV if os.environ.get(key)}
+    env["LANG"] = "C"
+    return env
 
 
 def _kill(proc):
@@ -174,6 +200,7 @@ class SshTransport:
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
                 close_fds=True,
+                env=_ssh_env(),
             )
         except OSError:
             raise SshTransportError(BRIDGE_UNREACHABLE) from None
@@ -293,7 +320,7 @@ class SshTransport:
     def _header(raw: bytes, action: str) -> dict:
         try:
             header = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             raise SshTransportError(BRIDGE_RESPONSE_INVALID) from None
         if (
             not isinstance(header, dict)
@@ -416,6 +443,7 @@ def parse_complete(envelope: object, request_id: str, allowed_domains: list[str]
         or not bridge_policy.is_zod_uuid(e["transfer_id"])
         or e["transfer_id"] != e["transfer_id"].lower()
         or not isinstance(e["file_path"], str)
+        or len(e["file_path"]) > MAX_FILE_PATH
         or not e["file_path"].startswith("/")
         or "\0" in e["file_path"]
         or not isinstance(e["sha256"], str)
@@ -424,6 +452,10 @@ def parse_complete(envelope: object, request_id: str, allowed_domains: list[str]
         or not 1 <= e["size_bytes"] <= MAX_PDF
         or e["content_type"] != "application/pdf"
         or not bridge_policy.is_valid_final_url(e["final_url"])
+        # The Mac sends origin + path only; a query or fragment can carry session
+        # or proxy state, and the answer is persisted before any route check.
+        or "?" in e["final_url"]
+        or "#" in e["final_url"]
         or final_host is None
         or not bridge_policy.host_matches(final_host.lower(), allowed_domains)
         or not bridge_policy.is_zod_datetime(e["expires_at"])

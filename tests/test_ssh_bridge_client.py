@@ -82,6 +82,18 @@ def test_argv_is_fixed_and_request_data_never_reaches_it():
         "ServerAliveInterval=15",
         "-o",
         "ServerAliveCountMax=2",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ForwardX11=no",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "PermitLocalCommand=no",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
         "--",
         "pkb-mac",
         "/opt/homebrew/bin/bun /x/remote-transfer.js",
@@ -109,6 +121,7 @@ def test_unsafe_host_or_command_is_refused(host, command):
 SCRIPT = r"""
 import json, os, sys, time
 open(os.environ["SCRIPT_ARGV"], "w").write(json.dumps(sys.argv[1:]))
+open(os.environ["SCRIPT_ARGV"] + ".env", "w").write(json.dumps(dict(os.environ)))
 plan = json.load(open(os.environ["SCRIPT_PLAN"]))
 if plan.get("sleep_before_stdin"):
     time.sleep(plan["sleep_before_stdin"])  # a remote that never drains its stdin
@@ -128,17 +141,17 @@ def scripted(tmp_path, monkeypatch):
     script = tmp_path / "ssh_script.py"
     script.write_text(SCRIPT)
     ssh = tmp_path / "ssh"
-    ssh.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{script}" "$@"\n')
+    # ssh runs with a minimal environment, so the script's own settings live in the wrapper.
+    names = {"SCRIPT_ARGV": "argv.json", "SCRIPT_STDIN": "stdin.json", "SCRIPT_PLAN": "plan.json"}
+    exports = "".join(f'export {key}="{tmp_path / name}"\n' for key, name in names.items())
+    ssh.write_text(f'#!/bin/sh\n{exports}exec "{sys.executable}" -I "{script}" "$@"\n')
     ssh.chmod(0o755)
-    monkeypatch.setenv("SCRIPT_ARGV", str(tmp_path / "argv.json"))
-    monkeypatch.setenv("SCRIPT_STDIN", str(tmp_path / "stdin.json"))
 
     def make(out: bytes, code: int, sleep: float = 0, deadline: float = 10, sleep_before_stdin: float = 0):
         (tmp_path / "out.bin").write_bytes(out)
         plan = {"out": str(tmp_path / "out.bin"), "code": code, "sleep": sleep}
         plan["sleep_before_stdin"] = sleep_before_stdin
         (tmp_path / "plan.json").write_text(json.dumps(plan))
-        monkeypatch.setenv("SCRIPT_PLAN", str(tmp_path / "plan.json"))
         config = SshConfig("pkb-mac", "remote-transfer", ssh=str(ssh), fetch_deadline=deadline, call_deadline=deadline)
         return SshTransport(config)
 
@@ -173,9 +186,23 @@ def test_fetch_streams_exact_bytes_and_sends_request_on_stdin_only(scripted):
     }
 
 
+def test_ssh_gets_a_minimal_environment_without_api_keys_or_bridge_tokens(scripted, monkeypatch):
+    for key in ("OPENROUTER_API_KEY", "ZOTERO_API_KEY", "ZOTERO_BRIDGE_TOKEN", "BRIDGE_AUTH_TOKEN"):
+        monkeypatch.setenv(key, "sentinel-" + key)
+    monkeypatch.setenv("HOME", "/home/fixture")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/run/fixture/agent.sock")
+    make, tmp = scripted
+    make(header() + PDF, 0).fetch(ROW, lambda chunk: None)
+    env = json.loads((tmp / "argv.json.env").read_text())
+    assert env["LANG"] == "C" and env["HOME"] == "/home/fixture" and env["SSH_AUTH_SOCK"] == "/run/fixture/agent.sock"
+    assert not [value for value in env.values() if "sentinel-" in value]
+    assert not [key for key in env if key.startswith(("ZOTERO_", "BRIDGE_", "OPENROUTER"))]
+
+
 @pytest.mark.parametrize(
     "out,code,error",
     [
+        (b"[" * 60000 + b"\n", 0, "BRIDGE_RESPONSE_INVALID"),  # within 64 KiB, nested past the recursion limit
         (header() + PDF[:100], 255, "BRIDGE_UNREACHABLE"),  # channel dropped mid-stream
         (header() + PDF[:100], 0, "BRIDGE_RESPONSE_INVALID"),  # remote ended early
         (header() + PDF + b"x", 0, "BRIDGE_RESPONSE_INVALID"),  # bytes beyond the declared size
@@ -488,6 +515,27 @@ def test_request_with_another_timeout_is_refused_before_ssh(owner):
     req = request()
     req.timeout_ms = 30000
     assert bridge.download_sync(req).error_code == "INVALID_REQUEST" and transport.calls == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"final_url": "https://ieeexplore.ieee.org/stampPDF/getPDF.jsp?token=secret"},
+        {"final_url": "https://ieeexplore.ieee.org/stampPDF/getPDF.jsp?"},
+        {"final_url": "https://ieeexplore.ieee.org/stampPDF/getPDF.jsp#session"},
+        {"file_path": "/" + "a" * 1100 + "/" + ROW["transfer_id"] + ".pdf"},
+    ],
+    ids=["query", "empty_query", "fragment", "long_file_path"],
+)
+def test_a_reply_with_url_state_or_an_oversized_path_is_never_persisted(owner, change):
+    transport = Transport()
+    transport.downloads.append(lambda payload: complete(payload) | change)
+    bridge, store = bridge_for(owner, transport)
+    req = request()
+    assert bridge.download_sync(req).error_code == "BRIDGE_RESPONSE_INVALID"
+    assert store.dispatch_record(req.request_id, "answer") is None  # not the request's answer
+    saved = [(owner / "requests" / n).read_text() for n in os.listdir(owner / "requests")]
+    assert not [text for text in saved if "secret" in text or "session" in text or "a" * 1100 in text]
 
 
 # Remote owner store ------------------------------------------------------------------

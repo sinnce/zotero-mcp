@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -73,8 +74,13 @@ class Lab:
                 }
             )
         )
+        self.fake_ssh({})
+
+    def fake_ssh(self, environ: dict):
+        """The client runs ssh with a minimal environment: the fake Mac's settings live in the wrapper."""
         ssh = self.bin / "ssh"
-        ssh.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{HERE / "fake_mac_bridge.py"}" "$@"\n')
+        exports = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in sorted(environ.items()) if k.startswith("FAKE_"))
+        ssh.write_text(f'#!/bin/sh\n{exports}exec "{sys.executable}" -I "{HERE / "fake_mac_bridge.py"}" "$@"\n')
         ssh.chmod(0o755)
 
     def profile(self, job: str) -> Path:
@@ -132,6 +138,7 @@ class Lab:
         if kill:
             environ["E2E_KILL"] = kill
         environ |= getattr(self, "env", {}) | (env or {})
+        self.fake_ssh(environ)
         args = json.dumps({"doi": DOI, "session": "institution", "job_id": job})
         proc = subprocess.run(
             [sys.executable, str(HERE / "run_flow.py"), args],
