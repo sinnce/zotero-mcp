@@ -117,6 +117,14 @@ _MAX_INGEST_BYTES = 512 * 1024 * 1024
 _READ_BLOCK = 1024 * 1024
 
 
+# The PDF header may follow leading bytes; readers accept it within the first KiB.
+_PDF_HEADER_WINDOW = 1024
+
+
+def _pdf_signature(head: bytes) -> bool:
+    return b"%PDF-" in head[:_PDF_HEADER_WINDOW]
+
+
 class _UnreadableFile(Exception):
     pass
 
@@ -147,11 +155,11 @@ def _file_hashes(path) -> _Artifact:
             byte_count += len(block)
             if byte_count > _MAX_INGEST_BYTES:
                 raise _UnreadableFile()
-            if len(head) < 5:
-                head += block[: 5 - len(head)]
+            if len(head) < _PDF_HEADER_WINDOW:
+                head += block[: _PDF_HEADER_WINDOW - len(head)]
             sha256.update(block)
             md5.update(block)
-        return _Artifact(sha256.hexdigest(), md5.hexdigest(), byte_count, head == b"%PDF-")
+        return _Artifact(sha256.hexdigest(), md5.hexdigest(), byte_count, _pdf_signature(head))
     except OSError:
         raise _UnreadableFile() from None
     finally:
@@ -251,11 +259,22 @@ def _attachment_error(result, code, message, *, recoverable=True):
 
 
 _IMPORTED = ("imported_file", "imported_url")
-_UNTYPED = (None, "", "application/octet-stream", "binary/octet-stream")
+# Declared types that reliably exclude PDF content; anything else (untyped,
+# unknown, octet-stream, x-download, ...) is decided by the stored bytes.
+_NON_PDF_TYPES = re.compile(
+    r"(text|image|audio|video|message|font)/|application/(epub|zip|json|xml|msword|vnd\.|x-tex|x-bibtex|rtf)",
+    re.IGNORECASE,
+)
 
 
-def _pdf_typed(data):
-    return data.get("contentType") == "application/pdf" or data.get("filename", "").lower().endswith(".pdf")
+def _pdf_declared(data):
+    """Any metadata evidence of a PDF: a .pdf name or a PDF-ish MIME type (application/x-pdf, text/pdf, ...)."""
+    mime = (data.get("contentType") or "").lower()
+    return "pdf" in mime or "acrobat" in mime or data.get("filename", "").lower().endswith(".pdf")
+
+
+def _pdf_excluded(data):
+    return not _pdf_declared(data) and bool(_NON_PDF_TYPES.match(data.get("contentType") or ""))
 
 
 def _attach(zot, result, path, artifact: _Artifact | None, is_pdf: bool = False):
@@ -265,7 +284,9 @@ def _attach(zot, result, path, artifact: _Artifact | None, is_pdf: bool = False)
         )
     try:
         with _parent_lock(zot, result.item_key):
-            return _attach_locked(zot, result, path, artifact, is_pdf or artifact.pdf_magic)
+            # Any evidence makes it a PDF: verified type, a .pdf name or the signature.
+            is_pdf = is_pdf or artifact.pdf_magic or path.name.lower().endswith(".pdf")
+            return _attach_locked(zot, result, path, artifact, is_pdf)
     except _LibraryBusy:
         return _attachment_error(
             result, "ZOTERO_LIBRARY_BUSY", "Another ingest is writing an attachment for this item; retry."
@@ -318,7 +339,7 @@ def _attach_locked(zot, result, path, artifact: _Artifact, is_pdf: bool):
             if data.get("itemType") == "attachment" and data.get("parentItem") == parent
         ]
         for data in children:
-            if data.get("linkMode") not in _IMPORTED and (same(data) or (is_pdf and _pdf_typed(data))):
+            if data.get("linkMode") not in _IMPORTED and (same(data) or (is_pdf and _pdf_declared(data))):
                 return _conflict(
                     result,
                     data,
@@ -350,17 +371,18 @@ def _attach_locked(zot, result, path, artifact: _Artifact, is_pdf: bool):
         others = [data for data in imported if data not in ours]
         if is_pdf:
             for data in others:
-                typed = _pdf_typed(data)
-                if not typed and data.get("contentType") not in _UNTYPED:
+                declared = _pdf_declared(data)
+                if not declared and _pdf_excluded(data):
                     continue
-                if typed and data.get("md5"):
+                if declared and data.get("md5"):
+                    # A different digest on a declared PDF is a different PDF.
                     return _conflict(
                         result,
                         data,
                         "ATTACHMENT_EXISTS_DIFFERENT_BYTES",
                         "The item already has a different PDF; nothing was written.",
                     )
-                # No usable digest or no declared type: only the stored bytes can tell.
+                # Metadata cannot settle it: only the stored bytes can.
                 body = _stored_bytes(zot, data["key"])
                 if equal(body):
                     result.attachment_key = data["key"]
@@ -373,7 +395,8 @@ def _attach_locked(zot, result, path, artifact: _Artifact, is_pdf: bool):
                         "ATTACHMENT_CONFLICT",
                         "The item has an attachment whose bytes cannot be verified.",
                     )
-                if body.startswith(b"%PDF-"):
+                if declared or _pdf_signature(body):
+                    # A declared PDF with other bytes is a conflict even if its bytes do not sniff as PDF.
                     return _conflict(
                         result,
                         data,

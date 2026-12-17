@@ -167,6 +167,101 @@ def test_untyped_non_pdf_sibling_does_not_block_the_pdf(tmp_path):
     zot.create_items.assert_called_once()
 
 
+def _pdf_with_offset(tag):
+    """A readable PDF whose header follows a leading newline (readers accept up to 1 KiB)."""
+    return b"\n" + make_pdf(tag)
+
+
+def test_newline_prefixed_pdf_still_counts_as_pdf(tmp_path):
+    """Reviewer repro P1-N6 (a): ordinary old.pdf exists; direct ingest of newline-prefixed new.pdf."""
+    body = _pdf_with_offset("offset incoming")
+    path = tmp_path / "new.pdf"
+    path.write_bytes(body)
+    zot = _zot([_pdf_child("ATTACH01", "old.pdf", OLD)], {"ATTACH01": OLD})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    assert result.attachment_error.code == "ATTACHMENT_EXISTS_DIFFERENT_BYTES"
+    zot.create_items.assert_not_called()
+    zot.upload_attachments.assert_not_called()
+
+
+def test_signature_after_offset_in_unnamed_file_is_a_pdf(tmp_path):
+    path = tmp_path / "download"
+    path.write_bytes(_pdf_with_offset("offset unnamed"))
+    zot = _zot([_pdf_child("ATTACH01", "old.pdf", OLD)], {"ATTACH01": OLD})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    assert result.attachment_error.code == "ATTACHMENT_EXISTS_DIFFERENT_BYTES"
+    zot.create_items.assert_not_called()
+
+
+def test_declared_pdf_without_digest_is_a_conflict_even_if_bytes_do_not_sniff(tmp_path):
+    """Reviewer repro P1-N6 (b): existing newline-prefixed old.pdf (PDF MIME, no md5); incoming verified PDF."""
+    path = tmp_path / "new.pdf"
+    path.write_bytes(NEW)
+    stored = b"\n" * 2000 + OLD  # header beyond the sniffing window
+    zot = _zot([_pdf_child("LEGACY01", "old.pdf", md5=False)], {"LEGACY01": stored})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path, artifact_type="pdf")
+
+    assert (result.attachment_key, result.attachment_error.code) == ("LEGACY01", "ATTACHMENT_EXISTS_DIFFERENT_BYTES")
+    zot.create_items.assert_not_called()
+    zot.upload_attachments.assert_not_called()
+
+
+@pytest.mark.parametrize("mime", ["application/x-pdf", "application/acrobat", "text/pdf", "Application/PDF"])
+def test_pdf_ish_mime_counts_as_existing_pdf(tmp_path, mime):
+    """Reviewer repro P1-3: old.bin with application/x-pdf vs verified new.bin."""
+    path = tmp_path / "new.bin"
+    path.write_bytes(NEW)
+    zot = _zot([_child("ATTACH01", "old.bin", mime, OLD)], {"ATTACH01": OLD})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path, artifact_type="pdf")
+
+    assert (result.attachment_key, result.attachment_error.code) == ("ATTACH01", "ATTACHMENT_EXISTS_DIFFERENT_BYTES")
+    zot.file.assert_not_called()  # the declared type alone decides; a digest is on record
+    zot.create_items.assert_not_called()
+
+
+@pytest.mark.parametrize("mime", ["application/x-download", "application/unknown", "application/force-download"])
+def test_unknown_mime_with_digest_is_decided_by_stored_bytes(tmp_path, mime):
+    path = tmp_path / "new.pdf"
+    path.write_bytes(NEW)
+    zot = _zot([_child("BLOB0001", "file", mime, OLD)], {"BLOB0001": b"\n" + OLD})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    assert (result.attachment_key, result.attachment_error.code) == ("BLOB0001", "ATTACHMENT_EXISTS_DIFFERENT_BYTES")
+    zot.file.assert_called_with("BLOB0001")
+    zot.create_items.assert_not_called()
+
+
+def test_unreadable_undetermined_sibling_fails_closed(tmp_path):
+    path = tmp_path / "new.pdf"
+    path.write_bytes(NEW)
+    zot = _zot([_child("BLOB0001", "file", "application/x-download", OLD)], {})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    assert (result.attachment_key, result.attachment_error.code) == ("BLOB0001", "ATTACHMENT_CONFLICT")
+    zot.create_items.assert_not_called()
+    zot.upload_attachments.assert_not_called()
+
+
+def test_declared_non_pdf_sibling_is_not_read(tmp_path):
+    path = tmp_path / "new.pdf"
+    path.write_bytes(NEW)
+    zot = _zot([_child("SNAP0001", "page.html", "text/html", b"<html>")], {})
+    zot.create_items.side_effect = lambda items: {"successful": {"0": {"key": items[0]["key"]}}}
+
+    ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    zot.create_items.assert_called_once()
+    assert "SNAP0001" not in [c.args[0] for c in zot.file.call_args_list]
+
+
 @pytest.mark.parametrize("link_mode", ["linked_file", "linked_url"])
 @pytest.mark.parametrize("filename, content_type", [("copy.pdf", "application/pdf"), ("copy.bin", "")])
 def test_linked_child_with_matching_digest_is_a_conflict_never_reused(tmp_path, link_mode, filename, content_type):
