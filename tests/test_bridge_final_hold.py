@@ -336,7 +336,7 @@ async def test_unconfigured_bridge_uses_documented_direct_download_channel(monke
     assert result["status"] == "complete"
     assert result["message"] == "Downloaded via HTTP"
     assert result["file_path"] == str(tmp_path / "direct.pdf")
-    assert "bridge_session" not in result["provenance"]
+    assert result["provenance"]["bridge_session"] is None  # absent fields are reported as null
     downloader_class.assert_called_once()
     # The direct channel must actually fetch the resolved location, not just
     # be constructed.

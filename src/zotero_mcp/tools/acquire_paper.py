@@ -131,12 +131,42 @@ def _bind_receipt(file_path, result) -> tuple[str, int]:
 
 
 def _provenance_dict(provenance: ProvenanceMetadata) -> dict:
-    # Only established fields are reported; ``None`` means "not established".
-    return {key: value for key, value in provenance.to_dict().items() if value is not None}
+    # Every field is reported; ``None`` (JSON null) means "not established".
+    return provenance.to_dict()
 
 
-def _bridge_provenance(config, location, session_name: str, role: str, fallback_reason: str | None):
-    """Provenance for a bridge download, taken only from the candidate that produced the file."""
+def _proxy_provider(config, location) -> str | None:
+    if location is None:
+        return None
+    if location.session_kind:
+        return location.session_kind
+    return "libproxy" if _is_explicit_libproxy_url(config, location) else None
+
+
+def _selected_candidate(config, location) -> dict:
+    """The chosen candidate's own identity, persisted with a durable job for replay.
+
+    A candidate reached through an institutional proxy or session is
+    ``institutional``; any other candidate keeps its own access method (an OA
+    copy fetched through the bridge stays ``oa``).
+    """
+    access = "institutional" if _proxy_provider(config, location) else getattr(location, "access_method", None)
+    return {
+        "access_method": access or None,
+        "resolver_name": getattr(location, "resolver_name", None) or None,
+        "license": getattr(location, "license", None) or None,
+    }
+
+
+def _bridge_provenance(
+    config, location, session_name: str, role: str, fallback_reason: str | None, selected: dict | None = None
+):
+    """Provenance for a bridge download, taken only from the candidate that produced the file.
+
+    The primary candidate keeps its own access method (an OA candidate fetched
+    through the bridge is still ``oa``), resolver and license. A durable replay
+    passes the ``selected`` record persisted with the job.
+    """
     if role == "direct":
         # Direct browser route: do not borrow the institutional candidate's resolver/license.
         return ProvenanceMetadata(
@@ -144,15 +174,15 @@ def _bridge_provenance(config, location, session_name: str, role: str, fallback_
             resolver_name=BRIDGE_DIRECT_BROWSER_RESOLVER,
             bridge_session=session_name,
         )
-    proxy_provider = location.session_kind if location is not None else None
-    if proxy_provider is None and location is not None and _is_explicit_libproxy_url(config, location):
-        proxy_provider = "libproxy"
+    if selected is None:
+        selected = _selected_candidate(config, location) if location is not None else {}
+    proxy_provider = _proxy_provider(config, location)
     return ProvenanceMetadata(
-        access_source="institutional",
-        resolver_name=getattr(location, "resolver_name", None),
+        access_source=selected.get("access_method") or "institutional",
+        resolver_name=selected.get("resolver_name"),
         proxy_provider=proxy_provider,
         fallback_reason=fallback_reason,
-        license=getattr(location, "license", None),
+        license=selected.get("license"),
         bridge_session=session_name,
     )
 
@@ -197,6 +227,9 @@ def _run_auto_ingest(ctx, resolution, file_path, identifier, provenance: Provena
 
 
 INGEST_METADATA_MISSING = "INGEST_METADATA_MISSING"
+# A replayed durable job without a DOI or arXiv id cannot find the item an
+# earlier attempt may have created, so it never creates another one.
+INGEST_REPLAY_UNRECONCILED = "INGEST_REPLAY_UNRECONCILED"
 
 
 def _report_auto_ingest(out: dict, result: IngestResult | PipelineError | None) -> None:
@@ -379,14 +412,28 @@ async def acquire_paper(
         except BridgeOwnershipError as exc:
             return _bridge_failure(exc.code, "Durable bridge job verification failed")
         if replay is not None:
-            result, role, metadata = replay
+            result, role, metadata, selected = replay
             if result.status != "complete":
                 return _bridge_download_failure(result)
             resolution = _ingest_resolution(metadata) if effective_auto_ingest else None
             message = _bridge_message(role, session_name)
-            # A replay carries no resolver identity or license: the durable binding
-            # stores only the access method, so those fields stay unestablished.
-            provenance = _bridge_provenance(config, None, session_name, role, None)
+            # Jobs bound before "selected" was persisted replay without resolver or license.
+            provenance = _bridge_provenance(config, None, session_name, role, None, selected)
+            if resolution is not None and resolution.identifier_type not in ("doi", "arxiv"):
+                out = _owned_bridge_output(ctx, None, identifier, result, provenance, message, False)
+                if out["status"] == "complete":
+                    out["zotero_ingest"] = {
+                        "status": "skipped",
+                        "error": PipelineError(
+                            step="ingest",
+                            code=INGEST_REPLAY_UNRECONCILED,
+                            message="Replayed job has no DOI or arXiv id to find an earlier Zotero item; "
+                            "nothing was written. Ingest the returned file once, explicitly.",
+                            recoverable=False,
+                        ).to_dict(),
+                    }
+                    out["status"] = "partial"
+                return out
             return _owned_bridge_output(ctx, resolution, identifier, result, provenance, message, effective_auto_ingest)
 
     resolution = await resolve_access(identifier, config)
@@ -510,6 +557,7 @@ async def _acquire_via_bridge(
                 identity,
                 candidates,
                 _ingest_metadata(resolution) if auto_ingest else None,
+                _selected_candidate(config, location),
             )
         except BridgeOwnershipError as exc:
             return _bridge_failure(exc.code, "Durable bridge job verification failed")

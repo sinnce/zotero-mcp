@@ -412,7 +412,7 @@ class TestAcquireHttpProvenance:
         assert out["zotero_item_key"] == "K1"
         passed = mock_ingest.call_args[1]["provenance"]
         assert isinstance(passed, ProvenanceMetadata)
-        assert {k: v for k, v in passed.to_dict().items() if v is not None} == out["provenance"]
+        assert passed.to_dict() == out["provenance"]
         assert passed.resolver_name == "pmc_oa"
         assert passed.license == "cc-by"
         assert passed.sha256 == _sha(SYNTHETIC_PDF)
@@ -639,7 +639,7 @@ class TestBridgeRouteProvenance:
         assert prov["sha256"] == _sha(proxy_bytes)
         assert prov["byte_count"] == len(proxy_bytes)
         passed = mock_ingest.call_args[1]["provenance"]
-        assert {k: v for k, v in passed.to_dict().items() if v is not None} == prov
+        assert passed.to_dict() == prov
         assert mock_ingest.call_args[1]["file_path"] == Path(out["file_path"])
         assert out["zotero_item_key"] == "BR1"
 
