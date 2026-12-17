@@ -962,6 +962,17 @@ async def merge_duplicates(
         await _deliver(ctx, notices)
 
 
+def _canonical_key(key) -> str:
+    # Zotero item keys are case-insensitive identifiers (Pyzotero uppercases them).
+    return key.strip().upper() if isinstance(key, str) else ""
+
+
+def _fetched_key(item) -> str:
+    if not isinstance(item, dict):
+        return ""
+    return _canonical_key(item.get("key") or (item.get("data") or {}).get("key"))
+
+
 def _merge_duplicates(keeper_key, duplicate_keys, confirm, client_ctx, ctx) -> str:
     try:
         read_zot, write_zot = _helpers._get_write_client(client_ctx)
@@ -969,13 +980,13 @@ def _merge_duplicates(keeper_key, duplicate_keys, confirm, client_ctx, ctx) -> s
         return str(e)
 
     try:
-        keeper_key = keeper_key.strip() if isinstance(keeper_key, str) else ""
+        keeper_key = _canonical_key(keeper_key)
         if not keeper_key:
             return "Input error: keeper_key is required."
-        # Normalize and de-duplicate; every occurrence of the keeper is removed.
+        # Canonicalize and de-duplicate; every occurrence of the keeper is removed.
         dup_keys = []
         for key in _helpers._normalize_str_list_input(duplicate_keys, "duplicate_keys"):
-            key = key.strip() if isinstance(key, str) else ""
+            key = _canonical_key(key)
             if key and key not in dup_keys:
                 dup_keys.append(key)
         if keeper_key in dup_keys:
@@ -987,10 +998,15 @@ def _merge_duplicates(keeper_key, duplicate_keys, confirm, client_ctx, ctx) -> s
 
         # Fetch all items and children
         keeper = write_zot.item(keeper_key)
+        # The keeper's identity is what the API returns for it, compared canonically.
+        if _fetched_key(keeper) != keeper_key:
+            return "Error: The keeper item could not be identified; nothing was changed."
         keeper_children = write_zot.children(keeper_key)
         duplicates = []
         for dk in dup_keys:
             dup_item = write_zot.item(dk)
+            if _fetched_key(dup_item) != dk or _fetched_key(dup_item) == keeper_key:
+                return f"Error: Duplicate {dk} resolves to the keeper or another item; nothing was changed."
             dup_children = write_zot.children(dk)
             duplicates.append({"item": dup_item, "children": dup_children})
 
@@ -1124,14 +1140,14 @@ def _merge_duplicates(keeper_key, duplicate_keys, confirm, client_ctx, ctx) -> s
         trashed = []
         not_trashed = []
         for dup in duplicates:
-            dup_key = dup["item"].get("key")
+            dup_key = _fetched_key(dup["item"])
             # Independent guard right before the destructive call: never trash the keeper.
             if dup_key not in dup_keys or dup_key == keeper_key:
                 not_trashed.append(f"{dup_key} (refused: not a requested duplicate)")
                 continue
             try:
                 dup_item = write_zot.item(dup_key)
-                if dup_item.get("key") != dup_key or dup_key == keeper_key:
+                if _fetched_key(dup_item) != dup_key or _fetched_key(dup_item) == keeper_key:
                     not_trashed.append(f"{dup_key} (refused: identity changed)")
                     continue
                 version = dup_item["version"]

@@ -118,3 +118,39 @@ def test_notice_delivery_failure_never_replaces_the_merge_result(monkeypatch):
     result = _merge("KEEP", ["DUP1"], BrokenCtx())
     assert _trashed(fake) == ["DUP1"]
     assert result.startswith("Merge complete")
+
+
+def _api_style(fake):
+    """Like Pyzotero's Zotero.item(), resolve keys case-insensitively (keys are uppercased)."""
+    real_item, real_children = fake.item, fake.children
+    fake.item = lambda key: real_item(key.upper())
+    fake.children = lambda key, **kw: real_children(key.upper(), **kw)
+    return fake
+
+
+@pytest.mark.parametrize(
+    "keeper, duplicates",
+    [("keep1234", ["KEEP1234"]), ("KEEP1234", ["keep1234", "DUP01234"]), (" keep1234", ["Keep1234 ", "dup01234"])],
+)
+def test_keeper_in_other_case_is_never_trashed(monkeypatch, keeper, duplicates):
+    """Reviewer repro: keeper 'keep1234' and duplicate 'KEEP1234' are the same Zotero item."""
+    fake = _api_style(_fake(monkeypatch, "KEEP1234", "DUP01234"))
+    result = _merge(keeper, duplicates)
+    assert "KEEP1234" not in _trashed(fake)
+    assert "`KEEP1234`" not in result.split("Duplicates trashed:")[-1]
+
+
+def test_lowercase_duplicate_is_trashed_under_its_canonical_key(monkeypatch):
+    fake = _api_style(_fake(monkeypatch, "KEEP1234", "DUP01234"))
+    result = _merge("keep1234", ["dup01234"])
+    assert _trashed(fake) == ["DUP01234"]
+    assert result.startswith("Merge complete")
+
+
+def test_duplicate_resolving_to_the_keeper_stops_before_any_write(monkeypatch):
+    fake = _fake(monkeypatch, "KEEP1234", "DUP01234")
+    real_item = fake.item
+    fake.item = lambda key: real_item("KEEP1234")  # the API answers every lookup with the keeper
+    result = _merge("KEEP1234", ["DUP01234"])
+    assert result.startswith("Error:")
+    assert fake.client.patch_calls == [] and fake.update_calls == []
