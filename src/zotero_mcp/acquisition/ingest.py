@@ -345,53 +345,55 @@ def _attach_locked(zot, result, path, artifact: _Artifact, is_pdf: bool):
                     "The existing attachment could not be verified for this file.",
                     recoverable=False,
                 )
-        else:
-            others = [data for data in imported if data not in ours]
-            if is_pdf:
-                for data in others:
-                    typed = _pdf_typed(data)
-                    if not typed and data.get("contentType") not in _UNTYPED:
-                        continue
-                    if typed and data.get("md5"):
-                        return _conflict(
-                            result,
-                            data,
-                            "ATTACHMENT_EXISTS_DIFFERENT_BYTES",
-                            "The item already has a different PDF; nothing was written.",
-                        )
-                    # No usable digest or no declared type: only the stored bytes can tell.
-                    body = _stored_bytes(zot, data["key"])
-                    if equal(body):
-                        result.attachment_key = data["key"]
+        # Before any write (a new child or the upload into our empty one), the
+        # rest of the inventory must allow it.
+        others = [data for data in imported if data not in ours]
+        if is_pdf:
+            for data in others:
+                typed = _pdf_typed(data)
+                if not typed and data.get("contentType") not in _UNTYPED:
+                    continue
+                if typed and data.get("md5"):
+                    return _conflict(
+                        result,
+                        data,
+                        "ATTACHMENT_EXISTS_DIFFERENT_BYTES",
+                        "The item already has a different PDF; nothing was written.",
+                    )
+                # No usable digest or no declared type: only the stored bytes can tell.
+                body = _stored_bytes(zot, data["key"])
+                if equal(body):
+                    result.attachment_key = data["key"]
+                    result.attachment_status = "stored"
+                    return result
+                if body is None:
+                    return _conflict(
+                        result,
+                        data,
+                        "ATTACHMENT_CONFLICT",
+                        "The item has an attachment whose bytes cannot be verified.",
+                    )
+                if body.startswith(b"%PDF-"):
+                    return _conflict(
+                        result,
+                        data,
+                        "ATTACHMENT_EXISTS_DIFFERENT_BYTES",
+                        "The item already has a different PDF; nothing was written.",
+                    )
+        elif not ours:
+            for data in others:
+                if data.get("filename") == path.name:
+                    result.attachment_key = data["key"]
+                    if _stored(zot, data["key"], artifact):
                         result.attachment_status = "stored"
                         return result
-                    if body is None:
-                        return _conflict(
-                            result,
-                            data,
-                            "ATTACHMENT_CONFLICT",
-                            "The item has an attachment whose bytes cannot be verified.",
-                        )
-                    if body.startswith(b"%PDF-"):
-                        return _conflict(
-                            result,
-                            data,
-                            "ATTACHMENT_EXISTS_DIFFERENT_BYTES",
-                            "The item already has a different PDF; nothing was written.",
-                        )
-            else:
-                for data in others:
-                    if data.get("filename") == path.name:
-                        result.attachment_key = data["key"]
-                        if _stored(zot, data["key"], artifact):
-                            result.attachment_status = "stored"
-                            return result
-                        return _attachment_error(
-                            result,
-                            "ATTACHMENT_CONFLICT",
-                            "The existing attachment could not be verified for this file.",
-                            recoverable=False,
-                        )
+                    return _attachment_error(
+                        result,
+                        "ATTACHMENT_CONFLICT",
+                        "The existing attachment could not be verified for this file.",
+                        recoverable=False,
+                    )
+        if not ours:
             result.attachment_key = _create(
                 zot,
                 {

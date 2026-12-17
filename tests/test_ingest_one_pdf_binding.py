@@ -240,6 +240,35 @@ def test_oversized_input_is_refused(tmp_path, monkeypatch):
     zot.upload_attachments.assert_not_called()
 
 
+def test_empty_deterministic_child_is_not_completed_next_to_another_pdf(tmp_path):
+    """An orphan child from a lost upload must not become a second PDF beside old.pdf."""
+    path = tmp_path / "new.pdf"
+    path.write_bytes(NEW)
+    orphan_key = ingest_module._key("ordinary-ingest-attachment", "EXISTING", hashlib.sha256(NEW).hexdigest())
+    orphan = _pdf_child(orphan_key, "new.pdf", md5=False)
+    zot = _zot([_pdf_child("ATTACH01", "old.pdf", OLD), orphan], {"ATTACH01": OLD})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    assert (result.attachment_key, result.attachment_error.code) == ("ATTACH01", "ATTACHMENT_EXISTS_DIFFERENT_BYTES")
+    zot.upload_attachments.assert_not_called()
+    zot.create_items.assert_not_called()
+
+
+def test_empty_deterministic_child_alone_is_completed(tmp_path):
+    path = tmp_path / "new.pdf"
+    path.write_bytes(NEW)
+    orphan_key = ingest_module._key("ordinary-ingest-attachment", "EXISTING", hashlib.sha256(NEW).hexdigest())
+    files = {}
+    zot = _zot([_pdf_child(orphan_key, "new.pdf", md5=False)], files)
+    zot.upload_attachments.side_effect = lambda *a, **k: files.update({orphan_key: NEW})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    assert (result.attachment_status, result.attachment_key) == ("stored", orphan_key)
+    zot.create_items.assert_not_called()
+
+
 def test_legacy_pdf_without_md5_and_other_bytes_is_a_conflict(tmp_path):
     path = tmp_path / "new.pdf"
     path.write_bytes(NEW)
