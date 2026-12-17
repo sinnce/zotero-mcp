@@ -274,9 +274,11 @@ async def test_institutional_access_disabled_refuses_direct_route(lab):
 async def test_final_url_must_equal_the_enrolled_stripped_url(lab, final_url):
     lab.transport.final_url = final_url
     first = await lab.run(allowed_hosts=["ieeexplore.ieee.org"])
-    if final_url.startswith("https://ieee.org/"):
-        # Outside allowed_domains: the reply is not a valid envelope; it is never recorded or acknowledged.
+    if final_url.startswith("https://ieee.org/") or "?" in final_url:
+        # Outside allowed_domains, or carrying a query (session or proxy state): the reply is not
+        # a valid envelope; it is never recorded or acknowledged.
         assert first["error_code"] == "BRIDGE_RESPONSE_INVALID"
+        assert not [n for n in os.listdir(lab.owner / "requests") if n.endswith((".ssh-answer.json", "-response.json"))]
     else:
         assert first == {"status": "failed", "error_code": "INSTITUTIONAL_ROUTE_UNVERIFIED"}
         assert await lab.run() == first
@@ -609,6 +611,37 @@ def test_a_failed_ingest_copy_write_leaves_nothing(tmp_path):
     with mode._ingest_copy(owner, receipt, "10.1109_5.58356.pdf", b"%PDF-1.7") as path:
         assert path.read_bytes() == b"%PDF-1.7"
     assert os.listdir(owner / "ingest") == []
+
+
+def test_the_ingest_copy_cleanup_never_masks_the_original_error(tmp_path, monkeypatch):
+    """Security review P2: a failing rmdir in cleanup must not replace the caller's exception."""
+    owner = tmp_path / "owner"
+    owner.mkdir(mode=0o700)
+    receipt = SimpleNamespace(transfer_id=str(uuid.uuid4()))
+    monkeypatch.setattr(mode.os, "rmdir", lambda *a, **k: (_ for _ in ()).throw(OSError("busy")))
+    with pytest.raises(LookupError, match="zotero upload failed"):
+        with mode._ingest_copy(owner, receipt, "10.1109_5.58356.pdf", b"%PDF-1.7"):
+            raise LookupError("zotero upload failed")
+    assert os.listdir(owner / "ingest" / receipt.transfer_id) == []  # the copy itself is gone
+
+
+def test_the_ingest_copy_refuses_a_shared_or_linked_folder(tmp_path):
+    owner = tmp_path / "owner"
+    owner.mkdir(mode=0o700)
+    receipt = SimpleNamespace(transfer_id=str(uuid.uuid4()))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    (owner / "ingest").mkdir(mode=0o700)
+    (owner / "ingest" / receipt.transfer_id).symlink_to(elsewhere)
+    with pytest.raises(OSError):
+        with mode._ingest_copy(owner, receipt, "10.1109_5.58356.pdf", b"%PDF-1.7"):
+            raise AssertionError("never yielded")
+    assert os.listdir(elsewhere) == []
+    (owner / "ingest" / receipt.transfer_id).unlink()
+    (owner / "ingest").chmod(0o755)  # not private
+    with pytest.raises(mode.BridgeOwnershipError):
+        with mode._ingest_copy(owner, receipt, "10.1109_5.58356.pdf", b"%PDF-1.7"):
+            raise AssertionError("never yielded")
 
 
 SPEC = {"doi": DOI, "title": TITLE, "subject_citation": CITATION}
@@ -1094,3 +1127,46 @@ def test_shutdown_during_ingest_holds_the_doi_lock_until_the_worker_returns(lab,
     done = asyncio.run(lab.run())  # the same job resumes; the stored PDF is reused, not written again
     assert done["status"] == "complete" and lab.zot.summary(DOI)["pdfs"] == 1
     assert log.count("download") == 1
+
+
+# A123-FIX4 ------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared", [True, False], ids=["pdf", "undeclared"])
+async def test_a_stored_file_reported_over_the_limit_is_refused_before_it_is_read(lab, monkeypatch, declared):
+    """Security review P2: Zotero's reported size refuses a huge attachment before zot.file reads it."""
+    from zotero_mcp.acquisition.bridge_ownership import MAX_PDF
+
+    lab.zot.create_items([{"key": "PARENT01", "itemType": "journalArticle", "DOI": DOI, "title": TITLE}])
+    _stored_pdf(lab.zot, "CHILD001", pdf())
+    if not declared:
+        data = lab.zot._load()
+        data["items"]["CHILD001"] |= {"contentType": "application/zip", "filename": "CHILD001.zip"}
+        lab.zot._save(data)
+    real = lab.zot.children
+
+    def reporting(parent, **kw):
+        rows = real(parent, **kw)
+        for row in rows:
+            row["links"] = {"enclosure": {"type": "application/pdf", "length": MAX_PDF + 1}}
+        return rows
+
+    reads = []
+    monkeypatch.setattr(lab.zot, "children", reporting)
+    monkeypatch.setattr(lab.zot, "file", lambda key: reads.append(key))
+    assert await lab.run() == {"status": "failed", "error_code": "EXISTING_PDF_UNVERIFIED"}
+    assert reads == [] and lab.transport.calls == []
+
+
+@pytest.mark.asyncio
+async def test_an_unreported_large_non_pdf_attachment_still_allows_the_request(lab):
+    """The size cap after a read applies to PDFs only: a large supplementary file does not block the DOI."""
+    from zotero_mcp.acquisition.bridge_ownership import MAX_PDF
+
+    lab.zot.create_items([{"key": "PARENT01", "itemType": "journalArticle", "DOI": DOI, "title": TITLE}])
+    _stored_pdf(lab.zot, "CHILD001", b"PK" + b"0" * MAX_PDF)
+    data = lab.zot._load()
+    data["items"]["CHILD001"] |= {"contentType": "application/zip", "filename": "CHILD001.zip"}
+    lab.zot._save(data)
+    assert (await lab.run())["status"] == "complete"

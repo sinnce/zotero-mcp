@@ -41,6 +41,11 @@ def _in_time(deadline):
 
 
 def _records(zot, method, *args, deadline=None):
+    for _, data in _record_rows(zot, method, *args, deadline=deadline):
+        yield data
+
+
+def _record_rows(zot, method, *args, deadline=None):
     seen = set()
     first_version = None
     for start in range(0, _PAGE_SIZE * _MAX_PAGES, _PAGE_SIZE):
@@ -64,7 +69,7 @@ def _records(zot, method, *args, deadline=None):
                 raise ValueError("Inconsistent Zotero inventory")
             seen.add(key)
             if not data.get("deleted"):
-                yield data
+                yield row, data
         if len(batch) < _PAGE_SIZE:
             return
     raise ValueError("Zotero inventory exceeds the ingest pagination limit")
@@ -641,8 +646,22 @@ def provenance_note_key(parent: str, sha256: str) -> str:
     return _key("ingest-provenance", parent, sha256)
 
 
-def _children(zot, parent, deadline=None):
-    rows = [data for data in _records(zot, zot.children, parent, deadline=deadline) if data.get("parentItem") == parent]
+def _enclosure_length(row):
+    """The stored file size Zotero reports in ``links.enclosure.length``, if any."""
+    links = row.get("links")
+    enclosure = links.get("enclosure") if isinstance(links, dict) else None
+    length = enclosure.get("length") if isinstance(enclosure, dict) else None
+    return length if type(length) is int and length >= 0 else None
+
+
+def _children(zot, parent, deadline=None, sizes=None):
+    """Attachments and notes of ``parent``; ``sizes`` (a dict) receives reported file sizes."""
+    rows = []
+    for row, data in _record_rows(zot, zot.children, parent, deadline=deadline):
+        if data.get("parentItem") == parent:
+            rows.append(data)
+            if sizes is not None and _enclosure_length(row) is not None:
+                sizes[data["key"]] = _enclosure_length(row)
     attachments = [data for data in rows if data.get("itemType") == "attachment"]
     notes = {data["key"]: data for data in rows if data.get("itemType") == "note"}
     return attachments, notes
@@ -661,10 +680,13 @@ class ExistingPdfUnverified(ValueError):
     """
 
 
-def _stored_pdfs(zot, attachments, deadline=None):
+def _stored_pdfs(zot, attachments, deadline=None, max_bytes=None, sizes=None):
     """Every child that is a PDF by its metadata or by its stored bytes, with those bytes.
 
     A linked PDF is outside Zotero storage and cannot be verified: it is refused.
+    With ``max_bytes``, a file Zotero reports (``sizes``) as larger is refused
+    before it is read, PDF or not (unread bytes cannot be ruled out as a PDF);
+    a PDF found larger after the read is refused too.
     """
     found = []
     for data in attachments:
@@ -674,13 +696,19 @@ def _stored_pdfs(zot, attachments, deadline=None):
                 raise ExistingPdfUnverified("The parent has a linked PDF")
             continue
         _in_time(deadline)
+        if max_bytes is not None and (sizes or {}).get(data["key"], 0) > max_bytes:
+            raise ExistingPdfUnverified("The parent stores a file over the size limit")
         body = _stored_bytes(zot, data["key"])
         if declared or (body is not None and b"%PDF-" in body[:_VERIFIED_PDF_WINDOW]):
+            if max_bytes is not None and body is not None and len(body) > max_bytes:
+                raise ExistingPdfUnverified("The parent stores a PDF over the size limit")
             found.append((data, body))
     return found
 
 
-def verified_pdf_preflight(zot, doi: str, verify, deadline: float | None = None) -> dict | None:
+def verified_pdf_preflight(
+    zot, doi: str, verify, deadline: float | None = None, max_bytes: int | None = None
+) -> dict | None:
     """The verified stored PDF for ``doi``, or ``None`` when the library has no PDF for it.
 
     Any stored PDF under the DOI's parent ends an institutional request before
@@ -693,13 +721,15 @@ def verified_pdf_preflight(zot, doi: str, verify, deadline: float | None = None)
     bytes are the ones a verified transfer recorded. ``deadline`` (monotonic)
     bounds the whole inventory scan with ``PreflightTimeout``; it is checked
     before every page and file request and before ``verify``, which has its own
-    worker limits.
+    worker limits. ``max_bytes`` refuses a stored PDF over it, and any file
+    Zotero reports as larger before reading it.
     """
     parent = _duplicate(zot, doi.strip().casefold(), None, deadline)
     if parent is None:
         return None
-    attachments, notes = _children(zot, parent, deadline)
-    pdfs = _stored_pdfs(zot, attachments, deadline)
+    sizes = {}
+    attachments, notes = _children(zot, parent, deadline, sizes)
+    pdfs = _stored_pdfs(zot, attachments, deadline, max_bytes, sizes)
     if not pdfs:
         return None
     (data, body), *rest = pdfs

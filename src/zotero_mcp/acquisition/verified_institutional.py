@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 import re
-import stat
 import threading
 import uuid
 from contextlib import ExitStack, contextmanager
@@ -22,7 +21,7 @@ from urllib.parse import urlsplit
 
 from . import bridge_policy
 from .bridge_client import BridgeDownloadRequest, BridgeDownloadResult
-from .bridge_ownership import MAX_PDF, BridgeOwnershipError, _child, _open, _root
+from .bridge_ownership import MAX_PDF, BridgeOwnershipError, _child, _open, _private, _root
 from .bridge_requests import _encode, _record, _unique_keys, bind_candidates, tool_job_identity
 from .institutional import build_ezproxy_url
 from .institutional_identity import (
@@ -309,7 +308,7 @@ def _preflight(zot, spec):
 
     try:
         deadline = time.monotonic() + PREFLIGHT_DEADLINE_S
-        return verified_pdf_preflight(zot, spec["doi"], _stored_verifier(spec), deadline)
+        return verified_pdf_preflight(zot, spec["doi"], _stored_verifier(spec), deadline, MAX_PDF)
     except PreflightTimeout:
         raise _IngestFailure("DUPLICATE_CHECK_TIMEOUT") from None
     except ExistingPdfUnverified:
@@ -347,30 +346,36 @@ def _ingest_copy(owner_root, receipt, name, body):
     so a process killed during the Zotero write leaves nothing a retry cannot find.
     The owned object keeps a single link.
     """
-    base = Path(owner_root) / "ingest"
-    folder = base / receipt.transfer_id
-    for directory in (base, folder):
+    tid = receipt.transfer_id
+    # Every step is relative to pinned private directories (no path lookups); the
+    # path is only handed to the Zotero upload, which opens it by name.
+    with _root(Path(owner_root)) as root, _child(root, "ingest", create=True) as base:
         try:
-            os.mkdir(directory, 0o700)
-        except FileExistsError:
-            pass
-        info = os.lstat(directory)
-        _require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700, "STORAGE_FAILURE")
-    path = folder / name
-    for leftover in os.listdir(folder):
-        os.unlink(folder / leftover)
-    try:
-        # Creation and every write are inside the cleanup scope: a failed write,
-        # flush or fsync leaves no copy behind.
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(body)
-            handle.flush()
-            os.fsync(handle.fileno())
-        yield path
-    finally:
-        path.unlink(missing_ok=True)
-        os.rmdir(folder)
+            with _child(base, tid, create=True) as folder:
+                for leftover in os.listdir(folder):
+                    os.unlink(leftover, dir_fd=folder)
+                try:
+                    # Creation and every write are inside the cleanup scope: a failed
+                    # write, flush or fsync leaves no copy behind.
+                    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder)
+                    with os.fdopen(fd, "wb") as handle:
+                        _private(os.fstat(handle.fileno()))
+                        handle.write(body)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    yield Path(owner_root) / "ingest" / tid / name
+                finally:
+                    try:
+                        os.unlink(name, dir_fd=folder)
+                    except FileNotFoundError:
+                        pass
+        finally:
+            # Best effort: never masks the original error; a leftover empty
+            # folder is cleaned by the next copy for this transfer.
+            try:
+                os.rmdir(tid, dir_fd=base)
+            except OSError:
+                pass
 
 
 def _ingest(clients, spec, receipt, body, note_lines, owner_root):
