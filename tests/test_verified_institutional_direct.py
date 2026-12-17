@@ -385,6 +385,22 @@ async def test_concurrent_job_for_the_same_doi_is_busy_before_dispatch(lab):
 
 
 @pytest.mark.asyncio
+async def test_acquisition_only_job_checks_the_library_before_any_dispatch(lab, tmp_path):
+    _store_elsewhere(lab, tmp_path)
+    result = await lab.run(ingest=False)
+    assert result["status"] == "duplicate" and lab.transport.calls == []
+
+    def unreadable():
+        raise RuntimeError("no client")
+
+    assert await lab.run(ingest=False, zotero=unreadable) == {
+        "status": "failed",
+        "error_code": "ZOTERO_LIBRARY_UNAVAILABLE",
+    }
+    assert lab.transport.calls == []
+
+
+@pytest.mark.asyncio
 async def test_unavailable_zotero_writer_stops_before_dispatch(lab):
     def broken():
         raise RuntimeError("no key")

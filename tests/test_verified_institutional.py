@@ -1,3 +1,4 @@
+import dataclasses
 import hashlib
 import importlib
 import json
@@ -50,8 +51,13 @@ def case(ownership_store, monkeypatch, tmp_path):  # noqa: F811
     }.items():
         monkeypatch.setenv("ZOTERO_BRIDGE_TRANSFER_" + key, str(val))
     monkeypatch.setenv("ZOTERO_BRIDGE_TOKEN", "x" * 32)
+    # Acquisition-only unless a test asks for ingest. Every job still reads its
+    # target library for the DOI preflight (a file-backed fake here).
+    monkeypatch.setenv("ZOTERO_MCP_LOCK_DIR", str(tmp_path / "locks"))
+    library = FakeZotero(tmp_path / "zotero.json")
+    monkeypatch.setattr(tool, "_get_write_client", lambda ctx: (library, library))
     config = AcquisitionConfig(
-        auto_ingest=True,
+        auto_ingest=False,
         institutional_access=InstitutionalConfig(
             enabled=True, provider="ezproxy", ezproxy_prefix=profile["proxy_suffix"]
         ),
@@ -146,7 +152,7 @@ def case(ownership_store, monkeypatch, tmp_path):  # noqa: F811
 
 
 @pytest.mark.asyncio
-async def test_acquisition_only_reopens_without_publisher_or_zotero(case):
+async def test_acquisition_only_reopens_without_publisher_or_zotero_writes(case, tmp_path):
     run, remote, _ = case
     one = await run()
     assert one["status"] == "complete", one
@@ -155,8 +161,48 @@ async def test_acquisition_only_reopens_without_publisher_or_zotero(case):
     assert one["provenance"]["transfer_id"] == TRANSFER and one["provenance"]["size_bytes"] == len(remote["body"])
     assert hashlib.sha256(Path(one["file_path"]).read_bytes()).hexdigest() == one["provenance"]["sha256"]
     assert await run() == one and remote["downloads"] == remote["acks"] == 1
+    assert FakeZotero(tmp_path / "zotero.json").summary(DOI)["writes"] == []
     Path(one["file_path"]).write_bytes(b"changed")
     assert (await run())["status"] == "failed" and remote["downloads"] == 1
+
+
+@pytest.mark.asyncio
+async def test_omitted_auto_ingest_follows_the_configuration(case, monkeypatch, tmp_path):
+    run, remote, _ = case
+    config = tool.load_acquisition_config()
+    monkeypatch.setattr(tool, "load_acquisition_config", lambda: dataclasses.replace(config, auto_ingest=True))
+    done = await run()
+    assert done["status"] == "complete" and done["library_receipt"]["zotero_attachment_key"]
+    assert FakeZotero(tmp_path / "zotero.json").summary(DOI)["pdfs"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auto_ingest", [None, False])
+async def test_acquisition_only_job_for_a_stored_doi_sends_no_publisher_request(case, tmp_path, auto_ingest):
+    """Review P1: a verified PDF exists; a new acquisition-only job must stop at the preflight."""
+    from zotero_mcp.acquisition.ingest import ingest_paper
+
+    run, remote, _ = case
+    stored = tmp_path / "stored.pdf"
+    stored.write_bytes(remote["body"])
+    library = FakeZotero(tmp_path / "zotero.json")
+    assert ingest_paper(library, library, title=TITLE, doi=DOI, file_path=stored).attachment_status == "stored"
+    writes = len(library.summary(DOI)["writes"])
+    result = await run(auto_ingest=auto_ingest)
+    assert result["status"] == "duplicate", result
+    assert remote["downloads"] == 0 and len(library.summary(DOI)["writes"]) == writes
+
+
+@pytest.mark.asyncio
+async def test_acquisition_only_without_a_readable_library_sends_nothing(case, monkeypatch):
+    run, remote, _ = case
+
+    def unreadable(ctx):
+        raise RuntimeError("no Zotero client")
+
+    monkeypatch.setattr(tool, "_get_write_client", unreadable)
+    assert await run(auto_ingest=False) == {"status": "failed", "error_code": "ZOTERO_LIBRARY_UNAVAILABLE"}
+    assert remote["downloads"] == 0
 
 
 @pytest.mark.asyncio

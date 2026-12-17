@@ -378,6 +378,24 @@ def _build_bridge_output(provenance: ProvenanceMetadata, message: str, file_path
     }
 
 
+def _institutional_library(ctx, write: bool):
+    """``(read, target)`` clients for a verified institutional job.
+
+    The target is the library a verified PDF is written to. Without a writer
+    (local-only mode) an acquisition-only job checks the local library instead;
+    an ingest job needs the writer.
+    """
+    try:
+        return _get_write_client(ctx)
+    except ValueError:
+        if write:
+            raise
+        from zotero_mcp import client as zotero_client
+
+        read = zotero_client.get_zotero_client()
+        return read, read
+
+
 @mcp.tool()
 async def acquire_paper(
     identifier: str,
@@ -394,14 +412,15 @@ async def acquire_paper(
             return _bridge_failure("CAPABILITY_UNAVAILABLE", "Verified transfer requires POSIX")
         from zotero_mcp.acquisition.verified_institutional import acquire_verified_institutional
 
+        ingest = config.auto_ingest if auto_ingest is None else auto_ingest is True
         return await acquire_verified_institutional(
             identifier,
             session_name,
             bridge_job_id,
-            auto_ingest is True,
+            ingest,
             config,
             BridgeClient(),
-            zotero=lambda: _get_write_client(ctx),
+            zotero=lambda: _institutional_library(ctx, ingest),
         )
     if bridge_job_id is None:
         return await _acquire_paper(ctx, config, identifier, session_name, auto_ingest, None)

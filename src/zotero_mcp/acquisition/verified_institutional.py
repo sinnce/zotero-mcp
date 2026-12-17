@@ -428,43 +428,44 @@ async def _cleanup_after_expiry(bridge, store, job, receipt, expires_at):
 async def acquire_verified_institutional(identifier, session_name, job_id, ingest, config, bridge, zotero=None):
     """A transfer ACK certifies the owner copy; a library receipt is a separate result.
 
-    ``zotero`` returns the ``(read, write)`` Zotero clients. With ``ingest`` the
-    DOI is checked in Zotero before any dispatch and held under one lock until
-    the verified PDF is stored and read back.
+    ``zotero`` returns the ``(read, target)`` Zotero clients; ``target`` is the
+    library the DOI is checked in and, with ``ingest``, written to. Every job
+    needs it, acquisition-only ones too: the duplicate check is separate from
+    write authorization, and no browser work starts without a fresh DOI
+    preflight there. The DOI stays under one lock until the verified PDF is
+    stored and read back.
     """
     try:
         spec, url, hosts = _load_scope(identifier, session_name, job_id, config)
         _require(transfer_mode() == "ssh" or bridge.configured, "BRIDGE_NOT_CONFIGURED")
-        clients = None
-        if ingest:
-            try:
-                clients = zotero() if zotero is not None else None
-            except Exception:
-                clients = None
-            _require(clients is not None, "ZOTERO_WRITE_UNAVAILABLE")
+        try:
+            clients = zotero() if zotero is not None else None
+        except Exception:
+            clients = None
+        # No readable target library: refuse before any SSH or publisher traffic.
+        _require(clients is not None, "ZOTERO_WRITE_UNAVAILABLE" if ingest else "ZOTERO_LIBRARY_UNAVAILABLE")
         await asyncio.to_thread(require_identity_capability)
         owner = VerifiedBridgeAcquisition.from_environment(bridge)
         _require(owner.store.policy_sha256 == spec["transfer_policy_sha256"], "INSTITUTIONAL_ROUTE_UNVERIFIED")
         with ExitStack() as held:
-            if clients is not None:
-                from .ingest import LockBusy, exclusive_lock
+            from .ingest import LockBusy, exclusive_lock
 
-                zot = clients[1]
-                try:
-                    held.enter_context(
-                        exclusive_lock(
-                            [
-                                "verified-institutional-doi",
-                                str(getattr(zot, "endpoint", "")),
-                                str(getattr(zot, "library_type", "")),
-                                str(getattr(zot, "library_id", "")),
-                                spec["doi"],
-                            ]
-                        )
+            zot = clients[1]
+            try:
+                held.enter_context(
+                    exclusive_lock(
+                        [
+                            "verified-institutional-doi",
+                            str(getattr(zot, "endpoint", "")),
+                            str(getattr(zot, "library_type", "")),
+                            str(getattr(zot, "library_id", "")),
+                            spec["doi"],
+                        ]
                     )
-                except LockBusy:
-                    raise BridgeOwnershipError("ZOTERO_LIBRARY_BUSY") from None
-            return await _acquire(owner, spec, url, hosts, session_name, job_id, identifier, clients)
+                )
+            except LockBusy:
+                raise BridgeOwnershipError("ZOTERO_LIBRARY_BUSY") from None
+            return await _acquire(owner, spec, url, hosts, session_name, job_id, identifier, clients, ingest)
     except (BridgeOwnershipError, ArticleIdentityError, LibraryVerificationError, _IngestFailure, PdfValidationError) as exc:
         return {"status": "failed", "error_code": exc.code}
     except (OSError, ValueError, TypeError, RecursionError):
@@ -472,7 +473,7 @@ async def acquire_verified_institutional(identifier, session_name, job_id, inges
         return {"status": "failed", "error_code": "INSTITUTIONAL_EVIDENCE_INVALID"}
 
 
-async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, clients):
+async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, clients, ingest):
     store, bridge = owner.store, owner.bridge
     direct = spec["version"] == 2
     identity = tool_job_identity(store, job_id, identifier, session_name, None, False)
@@ -486,8 +487,6 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
     def before_dispatch():
         # A fresh DOI preflight, under the per-DOI lock, immediately before any
         # operation that can start browser work (never cached from an earlier call).
-        if clients is None:
-            return
         found = _preflight(clients[1], spec)
         if found is not None:
             raise _Duplicate(found)
@@ -549,7 +548,7 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
         "provenance": proof,
         "ack_boundary": "verified_owner_pdf",
     }
-    if clients is not None:
+    if ingest:
         out["library_receipt"] = await asyncio.to_thread(
             _ingest, clients, spec, receipt, body, _note_lines(spec, proof), store.owner_root
         )
