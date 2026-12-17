@@ -501,6 +501,19 @@ def test_a_held_session_or_a_failed_lookup_after_a_download_error_decides_on_the
     assert transport.calls == ["download", "lookup", "lookup", "lookup"]
 
 
+def test_a_download_error_with_a_staged_row_is_not_final_and_the_stage_is_recovered(owner):
+    """A staged row after an error reply: never recorded as the error; the next call adopts the stage."""
+    transport = Transport()
+    transport.downloads.append(SshTransportError("INTERNAL_ERROR"))
+    staged_row = lambda p: {"request_id": p["request_id"], "state": "staged", "response": complete(p)}  # noqa: E731
+    transport.lookups += [staged_row, staged_row]
+    bridge, _ = bridge_for(owner, transport)
+    req = request()
+    assert bridge.download_sync(req).error_code == "INTERNAL_ERROR"
+    assert bridge.download_sync(req).status == "complete"
+    assert transport.calls == ["download", "lookup", "lookup"]  # no second download
+
+
 def test_an_expired_row_on_lookup_is_final(owner):
     """emu finding 2: a lookup on an expired, not yet retired row is the TRANSFER_EXPIRED error line."""
     transport = Transport()
