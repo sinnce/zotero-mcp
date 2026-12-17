@@ -666,7 +666,7 @@ class TestBridgeRouteProvenance:
             out = await acquire_paper(DOI, session_name="libproxy-test", auto_ingest=True, ctx=MagicMock())
         # Qualification's staged-artifact verification rejects the missing file first.
         assert out["status"] == "failed"
-        assert out["error_code"].startswith("ARTIFACT_")
+        assert out["error_code"] == "ARTIFACT_MISSING"
         assert "provenance" not in out
         mock_ingest.assert_not_called()
 
