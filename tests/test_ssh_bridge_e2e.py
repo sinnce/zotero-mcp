@@ -420,3 +420,39 @@ def test_the_emulator_refuses_unknown_or_missing_keys_like_the_strict_schema(tmp
     reply = json.loads(proc.stdout.decode().splitlines()[0])
     assert proc.returncode == 1 and reply["ok"] is False and reply["error_code"] == "INVALID_REQUEST"
     assert reply["action"] is None and reply["request_id"] is None
+
+
+@pytest.mark.parametrize(
+    "late,final",
+    [("stage", "complete"), ("no_pdf", "RECOVERY_REQUIRED")],
+    ids=["late_run_stages", "late_run_finds_no_pdf"],
+)
+def test_a_late_download_after_a_prelaunch_retry_never_causes_a_second_browser_run(tmp_path, late, final):
+    """Review delta4 P1: a pre-launch failure; the retry's download times out locally while its
+    remote process survives; Linux recovers (lookup: writing, free, 0) and re-dispatches; the
+    late process launches in between. One request id, one browser run (MAX_DOWNLOAD_ATTEMPTS 1)."""
+    lab = Lab(tmp_path)
+    faults = {"browser_prelaunch_failure": 1, "download_late_retry": 1}
+    if late == "no_pdf":
+        faults["browser_no_pdf"] = 1
+    lab.faults(**faults)
+    job = str(uuid.uuid4())
+    lab.profile(job)
+    assert _outcome(lab.run(job)) == "CAPABILITY_UNAVAILABLE"  # no launch, not final
+    assert _outcome(lab.run(job)) == "TIMEOUT"  # the retry's download outlives its SSH call
+    assert _outcome(lab.run(job)) == final  # recovery re-dispatches after the late launch
+    (row,) = lab.journal().values()
+    assert row["dispatches"] == 1 and _browser_runs(lab) == 1
+    if late == "stage":
+        # The recovery's own download came after the late launch: it replayed that stage.
+        assert [c for c in lab.calls() if c["action"] == "download"][-1] == dict(
+            action="download", request_id=row["request_id"], replay=True
+        )
+    late_calls = [c for c in lab.calls() if c["action"] == "late_download"]
+    assert late_calls == ([] if late == "stage" else [dict(late_calls[0], error_code="NO_PDF")])
+    invocations = lab.invocations()
+    replay = lab.run(job)
+    assert _outcome(replay) == final and lab.invocations() == invocations  # recorded: no SSH
+    assert _browser_runs(lab) == 1
+    zot = lab.zotero_summary()
+    assert zot["pdfs"] == (1 if final == "complete" else 0)

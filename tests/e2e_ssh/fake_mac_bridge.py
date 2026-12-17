@@ -180,12 +180,35 @@ def download(request, cfg):
         if row and row["state"] == "staged":
             log({"action": "download", "request_id": rid, "replay": True})
             return envelope(row, cfg)
+    if row and row["state"] == "writing" and fault("download_late_retry"):
+        # A retry download whose SSH call the Linux deadline ends while its remote process
+        # survives (own session) and only later reaches the session lock. The fake
+        # holds it until the next lookup has been answered from the journal, then
+        # runs it to the end before that lookup reply is sent (see ``lookup``).
+        open(path("late-pending"), "w").close()
+        if os.fork() == 0:
+            os.setsid()
+            devnull = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(devnull, fd)
+            for _ in range(600):
+                if os.path.exists(path("late-go")):
+                    break
+                time.sleep(0.05)
+            try:
+                download(request, cfg)
+            except Fail as exc:
+                log({"action": "late_download", "request_id": rid, "error_code": exc.code})
+            open(path("late-done"), "w").close()
+            os._exit(0)
+        time.sleep(60)  # no reply; the Linux deadline kills this process group
     held = session_lock(request["session_name"], hold=True)
     if held is None:
         raise Fail("SESSION_BUSY")
     with Gate() as journal:
         row = journal.get(rid)
-        if row and row["state"] in ("reserved", "writing") and row["dispatches"] >= 2:
+        # MAX_DOWNLOAD_ATTEMPTS = 1 (PKB #73): one browser run per request id.
+        if row and row["state"] in ("reserved", "writing") and row["dispatches"] >= 1:
             raise Fail("RECOVERY_REQUIRED")
         if row and row["state"] not in ("reserved", "writing"):
             raise Fail("ACK_CONFLICT")
@@ -273,6 +296,15 @@ def lookup(request, cfg):
         reply["session_lock"] = "free" if session_lock(request["session_name"]) is not None else "held"
     if state == "staged":
         reply["response"] = envelope(row, cfg)
+    if os.path.exists(path("late-pending")):
+        # The late download launches now: after this reply was read from the journal,
+        # before Linux receives it (the review's interleaving, made deterministic).
+        os.unlink(path("late-pending"))
+        open(path("late-go"), "w").close()
+        for _ in range(600):
+            if os.path.exists(path("late-done")):
+                break
+            time.sleep(0.05)
     return reply
 
 
