@@ -449,3 +449,57 @@ def test_a_different_transfer_for_a_pinned_request_is_refused(owner):
     with pytest.raises(BridgeOwnershipError) as caught:
         store.adopt(other)
     assert caught.value.code == "TRANSFER_NOT_FOUND"
+
+
+# ZOTERO_BRIDGE_TRANSFER_MODE=ssh in the generic durable path ----------------------------
+
+
+@pytest.mark.asyncio
+async def test_transfer_mode_ssh_builds_remote_store_and_acknowledges_with_proof(owner, monkeypatch):
+    from zotero_mcp.acquisition.async_bridge_client import AsyncBridgeClient
+    from zotero_mcp.acquisition.verified_bridge import VerifiedBridgeAcquisition
+
+    transport = Transport()
+    transport.downloads.append(complete)
+    transport.config = SshConfig("pkb-mac", "remote-transfer")
+    acks = []
+
+    def fetch(row, write, deadline_s=None):
+        write(PDF)
+        return {}
+
+    def ack(request_id, transfer_id, intent, receipt):
+        acks.append((intent, receipt))
+        return {"already_acknowledged": len(acks) > 1}
+
+    transport.fetch, transport.ack = fetch, ack
+    monkeypatch.setattr(SshTransport, "from_environment", classmethod(lambda cls: transport))
+    for key, value in {
+        "MODE": "ssh",
+        "OWNER_ROOT": str(owner),
+        "PROFILE_ID": "pkb-mac",
+        "OWNER_STORE_ID": "linux-owner",
+        "POLICY_SHA256": POLICY,
+    }.items():
+        monkeypatch.setenv("ZOTERO_BRIDGE_TRANSFER_" + key, value)
+    monkeypatch.delenv("ZOTERO_BRIDGE_TRANSFER_PRODUCER_ROOT", raising=False)
+
+    acquisition = VerifiedBridgeAcquisition.from_environment(AsyncBridgeClient())
+    assert isinstance(acquisition.bridge, SshBridge) and isinstance(acquisition.store, RemoteOwnershipStore)
+    job = str(uuid.uuid4())
+    first = await acquisition.acquire(job, request())
+    assert first.status == "complete" and Path(first.file_path).read_bytes() == PDF
+    again = await acquisition.acquire(job, request())
+    assert again.file_path == first.file_path and transport.calls == ["download"]
+    assert len(acks) == 2 and acks[0] == acks[1]
+    assert acks[0] == acquisition.store.proof(first.request_id, first.transfer_id)
+
+
+@pytest.mark.parametrize("mode", ["SSH", "http", "remote"])
+def test_unknown_transfer_mode_is_refused(monkeypatch, mode):
+    from zotero_mcp.acquisition.async_bridge_client import AsyncBridgeClient
+    from zotero_mcp.acquisition.verified_bridge import VerifiedBridgeAcquisition
+
+    monkeypatch.setenv("ZOTERO_BRIDGE_TRANSFER_MODE", mode)
+    with pytest.raises(BridgeOwnershipError):
+        VerifiedBridgeAcquisition.from_environment(AsyncBridgeClient())
