@@ -181,7 +181,9 @@ SCENARIOS = {
     "R2_channel_drop_mid_fetch": dict(faults={"fetch_truncate": 1}),
     "R4_killed_before_ack": dict(kill="before_ack"),
     "R5_ack_reply_lost": dict(faults={"ack_lost_reply": 1}),
+    "R6_killed_after_zotero_parent_item": dict(kill="zotero:after_create_journalArticle"),
     "R6_killed_after_zotero_upload": dict(kill="zotero:after_upload"),
+    "R6_killed_after_zotero_provenance_note": dict(kill="zotero:after_create_note"),
     "R7_killed_after_zotero_attachment_item": dict(kill="zotero:after_create_attachment"),
 }
 
@@ -241,6 +243,7 @@ def test_institutional_doi_is_stored_exactly_once_across_kill_points(tmp_path, s
 
     # Linux owner: one object, one intent, one receipt; no orphan partials or temp files.
     assert sorted(os.listdir(lab.owner / "partial")) == []
+    assert os.listdir(lab.owner / "ingest") == []  # the deterministic-name copy is gone
     assert len(os.listdir(lab.owner / "objects")) == 1
     assert len(os.listdir(lab.owner / "intents")) == len(os.listdir(lab.owner / "receipts")) == 1
     # (Third-party libraries may leave their own dotfiles in TMPDIR.)
