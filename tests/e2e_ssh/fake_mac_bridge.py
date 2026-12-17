@@ -204,6 +204,28 @@ def download(request, cfg):
         row["dispatches"] += 1  # charged, durably, immediately before the browser runs
         row["state"] = "writing"
     log({"action": "download", "request_id": rid, "replay": False, "browser_run": True})
+    if fault("download_detach_while_writing"):
+        # The SSH channel dies while the browser still runs. The real program
+        # ignores SIGHUP and keeps the session lock until the write ends; here
+        # a detached child (own session, inherited lock) finishes the write.
+        if os.fork() == 0:
+            os.setsid()
+            devnull = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(devnull, fd)
+            time.sleep(float(os.environ.get("FAKE_MAC_WRITE_DELAY_S", "3")))
+            stage(rid, row, cfg)
+            os._exit(0)
+        time.sleep(60)  # no reply; the Linux deadline kills this process group
+    stage(rid, row, cfg)
+    if fault("download_hang_after_stage"):
+        # No bounded reply: the Linux client must apply its own deadline.
+        time.sleep(60)
+    with Gate() as journal:
+        return envelope(journal[rid], cfg)
+
+
+def stage(rid, row, cfg):
     # "Browser": the publisher bytes are written to the stage.
     os.makedirs(path("producer", "stage"), exist_ok=True)
     shutil.copyfile(cfg["publisher_pdf"], stage_path(row))
@@ -212,10 +234,6 @@ def download(request, cfg):
     with Gate() as journal:
         row = journal[rid]
         row.update(state="staged", sha256=hashlib.sha256(body).hexdigest(), size_bytes=len(body))
-    if fault("download_hang_after_stage"):
-        # No bounded reply: the Linux client must apply its own deadline.
-        time.sleep(60)
-    return envelope(row, cfg)
 
 
 def lookup(request, cfg):

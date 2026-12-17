@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -129,7 +130,7 @@ class Lab:
         }
         if kill:
             environ["E2E_KILL"] = kill
-        environ |= env or {}
+        environ |= getattr(self, "env", {}) | (env or {})
         args = json.dumps({"doi": DOI, "session": "institution", "job_id": job})
         proc = subprocess.run(
             [sys.executable, str(HERE / "run_flow.py"), args],
@@ -162,7 +163,9 @@ class Lab:
 def _until_complete(lab, job, first):
     attempts = [first]
     while attempts[-1][1] is None or attempts[-1][1]["status"] != "complete":
-        assert len(attempts) <= 4, attempts
+        assert len(attempts) <= 12, attempts
+        if attempts[-1][1] and attempts[-1][1].get("error_code") == "TRANSFER_NOT_READY":
+            time.sleep(1)  # the Mac write still holds the session; poll, never re-dispatch
         attempts.append(lab.run(job))
     return attempts
 
@@ -171,6 +174,9 @@ def _until_complete(lab, job, first):
 SCENARIOS = {
     "none": dict(),
     "R1_download_reply_lost": dict(faults={"download_hang_after_stage": 1}),
+    "R1_channel_lost_while_mac_still_writing": dict(
+        faults={"download_detach_while_writing": 1}, env={"FAKE_MAC_WRITE_DELAY_S": "9"}, polls=True
+    ),
     "R2_killed_mid_fetch": dict(kill="mid_fetch"),
     "R2_channel_drop_mid_fetch": dict(faults={"fetch_truncate": 1}),
     "R4_killed_before_ack": dict(kill="before_ack"),
@@ -188,6 +194,7 @@ def test_institutional_doi_is_stored_exactly_once_across_kill_points(tmp_path, s
     job = str(uuid.uuid4())
     lab.profile(job)
 
+    lab.env = spec.get("env", {})
     first = lab.run(job, kill=spec.get("kill"))
     if spec.get("kill"):
         assert first[0] == -9, first  # the child really died at the kill point
@@ -195,6 +202,9 @@ def test_institutional_doi_is_stored_exactly_once_across_kill_points(tmp_path, s
         assert first[1]["status"] == "failed", first
     attempts = _until_complete(lab, job, first)
     done = attempts[-1][1]
+    if spec.get("polls"):
+        assert first[1]["error_code"] == "TIMEOUT"
+        assert any(a[1] and a[1].get("error_code") == "TRANSFER_NOT_READY" for a in attempts), attempts
     sha = hashlib.sha256(lab.body).hexdigest()
 
     # The second run of the same job is a pure replay: no dispatch, no fetch, no write.
