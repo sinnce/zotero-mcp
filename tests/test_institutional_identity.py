@@ -211,3 +211,22 @@ def test_supervised_worker_receives_payload_larger_than_pipe_buffer():
     out = identity._supervise([sys.executable, "-I", "-c", child], b"x" * (4 << 20), measure=_linux_rss)
     assert out == b"4194304"
     assert time.monotonic() - started < 5
+
+
+def test_live_worker_that_becomes_unmeasurable_is_killed(monkeypatch):
+    calls = []
+
+    def flaky(pid):
+        calls.append(pid)
+        if len(calls) > 2:
+            raise OSError("probe lost")
+        return _linux_rss(pid)
+
+    kills = []
+    real_killpg = os.killpg
+    monkeypatch.setattr(identity.os, "killpg", lambda pgid, sig: kills.append(sig) or real_killpg(pgid, sig))
+    started = time.monotonic()
+    with pytest.raises(ArticleIdentityError, match="^CAPABILITY_UNAVAILABLE$"):
+        identity._supervise([sys.executable, "-I", "-c", "import time; time.sleep(30)"], b"", measure=flaky)
+    assert time.monotonic() - started < 5
+    assert kills == [signal.SIGKILL]

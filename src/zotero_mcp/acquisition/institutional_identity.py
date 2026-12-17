@@ -300,9 +300,13 @@ def _supervise(argv, payload, *, measure, cap=_MEMORY_CAP, timeout=_WALL_TIMEOUT
         try:
             footprint = measure(process.pid)
         except Exception:
-            if process.poll() is not None:
-                return
-            raise ArticleIdentityError(_UNAVAILABLE) from None
+            # An exiting child can lose its address space before it becomes reapable. Allow one
+            # interval for that exit; a child that stays alive unmeasured is killed as unbounded.
+            try:
+                process.wait(interval)
+            except subprocess.TimeoutExpired:
+                raise ArticleIdentityError(_UNAVAILABLE) from None
+            return
         if not isinstance(footprint, int) or footprint < 0:
             raise ArticleIdentityError(_UNAVAILABLE)
         if footprint > cap:
