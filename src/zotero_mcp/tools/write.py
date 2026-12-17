@@ -927,10 +927,15 @@ class _MergeNotices:
 
 
 async def _deliver(ctx, notices: _MergeNotices) -> None:
+    # Notices are best-effort: a delivery failure must never replace the merge result
+    # after items were already trashed.
     for level, message in notices.messages:
-        sent = getattr(ctx, level)(message)
-        if hasattr(sent, "__await__"):
-            await sent
+        try:
+            sent = getattr(ctx, level)(message)
+            if hasattr(sent, "__await__"):
+                await sent
+        except Exception:
+            continue
 
 
 @mcp.tool(

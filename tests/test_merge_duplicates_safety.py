@@ -106,3 +106,15 @@ def test_keeper_warning_is_delivered_through_async_context(monkeypatch):
     ctx = AsyncCtx()
     _merge("KEEP", ["KEEP", "DUP1"], ctx)
     assert ("warning", "Keeper key 'KEEP' was in duplicate list — removed.") in ctx.delivered
+
+
+def test_notice_delivery_failure_never_replaces_the_merge_result(monkeypatch):
+    fake = _fake(monkeypatch, "KEEP", "DUP1")
+
+    class BrokenCtx(AsyncCtx):
+        async def info(self, message, **kwargs):
+            raise RuntimeError("client went away")
+
+    result = _merge("KEEP", ["DUP1"], BrokenCtx())
+    assert _trashed(fake) == ["DUP1"]
+    assert result.startswith("Merge complete")
