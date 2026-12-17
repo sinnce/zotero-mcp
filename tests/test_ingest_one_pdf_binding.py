@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import threading
@@ -357,8 +358,8 @@ def test_durable_output_must_equal_its_receipt(tmp_path, monkeypatch, declared_s
     ingest = MagicMock()
     monkeypatch.setattr(acquire_module, "ingest_paper", ingest)
     result = _owned(tmp_path, NEW, declared_sha, declared_size)
-    out = acquire_module._owned_bridge_output(
-        None, _resolution(), DOI, result, ProvenanceMetadata(), "Downloaded", True
+    out = asyncio.run(
+        acquire_module._owned_bridge_output(None, _resolution(), DOI, result, ProvenanceMetadata(), "Downloaded", True)
     )
     assert (out["status"], out["error_code"]) == ("failed", code)
     ingest.assert_not_called()
@@ -376,8 +377,8 @@ def test_durable_output_passes_its_binding_to_ingest(tmp_path, monkeypatch):
     monkeypatch.setattr(acquire_module, "ingest_paper", fake_ingest)
     monkeypatch.setattr(acquire_module, "_get_write_client", lambda ctx: (MagicMock(), MagicMock()))
     result = _owned(tmp_path, NEW, hashlib.sha256(NEW).hexdigest(), len(NEW))
-    out = acquire_module._owned_bridge_output(
-        None, _resolution(), DOI, result, ProvenanceMetadata(), "Downloaded", True
+    out = asyncio.run(
+        acquire_module._owned_bridge_output(None, _resolution(), DOI, result, ProvenanceMetadata(), "Downloaded", True)
     )
     assert out["status"] == "complete"
     assert seen["provenance"].sha256 == hashlib.sha256(NEW).hexdigest()

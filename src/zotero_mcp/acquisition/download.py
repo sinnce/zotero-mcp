@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import tempfile
@@ -8,7 +9,7 @@ from urllib.parse import unquote, urlsplit
 
 from .config import AcquisitionConfig
 from .http_client import PARTIAL_CONTENT_MESSAGE, fetch_with_retry, validate_content_type
-from .pdf_validation import PdfValidationError, validate_pdf_bytes
+from .pdf_validation import PdfValidationError, verify_pdf
 from .types import ArtifactDownload, PipelineError, ProvenanceMetadata
 
 logger = logging.getLogger(__name__)
@@ -114,7 +115,8 @@ class ArtifactDownloader:
                     recoverable=False,
                 )
             try:
-                validate_pdf_bytes(content)
+                # Parsed in a bounded worker process, off the event loop.
+                await asyncio.to_thread(verify_pdf, content)
             except PdfValidationError as exc:
                 return PipelineError(step="download", code=exc.code, message=exc.message, recoverable=False)
         elif normalized_expected_type == "text/html":

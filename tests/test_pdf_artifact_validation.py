@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import builtins
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -66,18 +65,137 @@ def test_invalid_pdfs_rejected(body):
     assert exc.value.code == pdf_validation.INVALID_PDF
 
 
-def test_validator_unavailable_fails_closed(monkeypatch):
-    real_import = builtins.__import__
+def _repaired_middle_page(pages=3):
+    """A PDF whose middle page object header is damaged without changing the file length.
 
-    def no_pymupdf(name, *args, **kwargs):
-        if name == "pymupdf":
-            raise ImportError(name)
-        return real_import(name, *args, **kwargs)
+    The header, trailer, page count and first/last pages are intact; MuPDF only
+    repairs the document when the damaged page is loaded.
+    """
+    import re
 
-    monkeypatch.setattr(builtins, "__import__", no_pymupdf)
+    import pymupdf
+
+    with pymupdf.open(stream=PDF if pages == 3 else make_pdf("repair", pages), filetype="pdf") as document:
+        xref = document[pages // 2].xref
+    body = PDF if pages == 3 else make_pdf("repair", pages)
+    match = re.search(rb"\n%d 0 obj" % xref, body)
+    damaged = body[: match.start() + 1] + b"%d 0 xbj" % xref + body[match.end() :]
+    assert len(damaged) == len(body)
+    return damaged
+
+
+def test_document_repaired_while_loading_a_middle_page_is_rejected():
+    with pytest.raises(pdf_validation.PdfValidationError) as exc:
+        pdf_validation.validate_pdf_bytes(_repaired_middle_page())
+    assert exc.value.code == pdf_validation.INVALID_PDF
+
+
+@pytest.fixture
+def fresh_verdicts(monkeypatch):
+    monkeypatch.setattr(pdf_validation, "_VERDICTS", type(pdf_validation._VERDICTS)())
+
+
+def _fake_worker(monkeypatch, code):
+    import sys
+
+    monkeypatch.setattr(pdf_validation, "_worker_argv", lambda check_parser: [sys.executable, "-I", "-c", code])
+
+
+def test_parser_never_runs_in_the_server_process(monkeypatch, fresh_verdicts):
+    def in_process(*args, **kwargs):
+        raise AssertionError("native PDF parsing must run in the worker")
+
+    monkeypatch.setattr(pdf_validation, "_inspect", in_process)
+    assert pdf_validation.validate_pdf_bytes(PDF) == 3
+
+
+def test_validator_unavailable_fails_closed(monkeypatch, fresh_verdicts):
+    _fake_worker(monkeypatch, 'import sys; sys.stdout.write(\'{"error": "PDF_VALIDATOR_UNAVAILABLE"}\')')
     with pytest.raises(pdf_validation.PdfValidationError) as exc:
         pdf_validation.validate_pdf_bytes(PDF)
     assert exc.value.code == pdf_validation.PDF_VALIDATOR_UNAVAILABLE
+    assert pdf_validation.pdf_validator_available() is False
+
+
+def test_worker_without_pymupdf_reports_unavailable(monkeypatch, fresh_verdicts):
+    import shutil
+    import subprocess
+
+    python = shutil.which("python3", path="/usr/bin:/bin")
+    if python is None or subprocess.run([python, "-I", "-c", "import pymupdf"], capture_output=True).returncode == 0:
+        pytest.skip("needs a system python without PyMuPDF")
+    script = str(pdf_validation.Path(pdf_validation.__file__).resolve())
+    monkeypatch.setattr(pdf_validation, "_worker_argv", lambda check_parser: [python, "-I", "-B", script])
+    with pytest.raises(pdf_validation.PdfValidationError) as exc:
+        pdf_validation.validate_pdf_bytes(PDF)
+    assert exc.value.code == pdf_validation.PDF_VALIDATOR_UNAVAILABLE
+
+
+def test_missing_worker_executable_is_unavailable(monkeypatch, fresh_verdicts):
+    monkeypatch.setattr(pdf_validation, "_worker_argv", lambda check_parser: ["/nonexistent/python"])
+    with pytest.raises(pdf_validation.PdfValidationError) as exc:
+        pdf_validation.validate_pdf_bytes(PDF)
+    assert exc.value.code == pdf_validation.PDF_VALIDATOR_UNAVAILABLE
+
+
+def test_hung_worker_is_killed_at_the_deadline(monkeypatch, fresh_verdicts):
+    import time
+
+    monkeypatch.setattr(pdf_validation, "_WALL_SECONDS", 1)
+    _fake_worker(monkeypatch, "import time; time.sleep(30)")
+    started = time.monotonic()
+    with pytest.raises(pdf_validation.PdfValidationError) as exc:
+        pdf_validation.validate_pdf_bytes(PDF)
+    assert exc.value.code == pdf_validation.PDF_VALIDATION_LIMIT
+    assert time.monotonic() - started < 10
+
+
+def test_crashed_worker_is_contained(monkeypatch, fresh_verdicts):
+    _fake_worker(monkeypatch, "import os, signal; os.kill(os.getpid(), signal.SIGSEGV)")
+    with pytest.raises(pdf_validation.PdfValidationError) as exc:
+        pdf_validation.validate_pdf_bytes(PDF)
+    assert exc.value.code == pdf_validation.PDF_VALIDATION_LIMIT
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'import sys; sys.stdout.write(\'{"error": "anything else"}\')',
+        "import sys; sys.stdout.write('not json')",
+        "import sys; sys.stdout.write('{\"pages\": 0}')",
+        "import sys; sys.stdout.write('{\"pages\": 2}'); sys.exit(3)",
+    ],
+    ids=["unknown-code", "garbage", "zero-pages", "nonzero-exit"],
+)
+def test_worker_answers_map_to_fixed_codes(monkeypatch, fresh_verdicts, code):
+    _fake_worker(monkeypatch, code)
+    with pytest.raises(pdf_validation.PdfValidationError) as exc:
+        pdf_validation.validate_pdf_bytes(PDF)
+    assert exc.value.code == pdf_validation.INVALID_PDF
+
+
+def test_verdict_is_bound_to_the_digest_and_reused(monkeypatch, fresh_verdicts):
+    import hashlib
+
+    runs = []
+    real = pdf_validation._run_worker
+    monkeypatch.setattr(pdf_validation, "_run_worker", lambda body, **kw: runs.append(body) or real(body, **kw))
+    verdict = pdf_validation.verify_pdf(PDF)
+    assert (verdict.sha256, verdict.byte_count, verdict.pages) == (hashlib.sha256(PDF).hexdigest(), len(PDF), 3)
+    assert pdf_validation.verify_pdf(PDF) == verdict
+    other = make_pdf("other bytes", pages=2)
+    assert pdf_validation.verify_pdf(other).pages == 2
+    assert runs == [PDF, other]
+
+
+def test_rejections_are_never_cached(monkeypatch, fresh_verdicts):
+    with pytest.raises(pdf_validation.PdfValidationError):
+        pdf_validation.verify_pdf(_repaired_middle_page())
+    assert not pdf_validation._VERDICTS
+
+
+def test_parser_available_in_test_environment():
+    assert pdf_validation.pdf_validator_available() is True
 
 
 # --- HTTP ------------------------------------------------------------------------
@@ -197,6 +315,27 @@ async def test_acquire_truncated_200_is_not_complete_and_writes_nothing(httpx_mo
     zot.create_items.assert_not_called()
 
 
+async def test_http_acquisition_parses_the_artifact_once_and_binds_its_digest(
+    httpx_mock: HTTPXMock, monkeypatch, fresh_verdicts
+):
+    import hashlib
+
+    body = make_pdf("parse once", pages=2)
+    httpx_mock.add_response(content=body, headers={"content-type": "application/pdf"})
+    runs = []
+    real = pdf_validation._run_worker
+    monkeypatch.setattr(pdf_validation, "_run_worker", lambda data, **kw: runs.append(data) or real(data, **kw))
+    with (
+        patch.object(acquire_module, "resolve_access", new=AsyncMock(return_value=_resolution())),
+        patch.object(acquire_module, "BridgeClient") as bridge_class,
+    ):
+        bridge_class.return_value.configured = False
+        result = await acquire_paper("10.1234/test", auto_ingest=False)
+    assert result["status"] == "complete"
+    assert result["provenance"]["sha256"] == hashlib.sha256(body).hexdigest()
+    assert runs == [body]
+
+
 @pytest.mark.asyncio
 async def test_acquire_rechecks_downloaded_file_not_just_downloader_claim(tmp_path):
     # A downloader result is not trusted: the file on disk is what gets ingested.
@@ -233,12 +372,12 @@ async def test_bridge_truncated_pdf_with_matching_hash_is_rejected(bridge_artifa
     ingest.assert_not_called()
 
 
-def test_durable_owned_output_rejects_truncated_pdf(tmp_path):
+async def test_durable_owned_output_rejects_truncated_pdf(tmp_path):
     owned = tmp_path / "owned.pdf"
     owned.write_bytes(TRUNCATED)
     result = SimpleNamespace(file_path=str(owned), sha256=None, size_bytes=len(TRUNCATED))
     with patch.object(acquire_module, "ingest_paper") as ingest:
-        out = acquire_module._owned_bridge_output(
+        out = await acquire_module._owned_bridge_output(
             None, _resolution(), "10.1234/test", result, acquire_module.ProvenanceMetadata(), "msg", True
         )
     assert (out["status"], out["error_code"]) == ("failed", pdf_validation.INVALID_PDF)

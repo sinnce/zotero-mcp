@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 import os
 import shutil
@@ -30,9 +29,10 @@ from zotero_mcp.acquisition.download import ArtifactDownloader
 from zotero_mcp.acquisition.ingest import ingest_paper
 from zotero_mcp.acquisition.pdf_validation import (
     INVALID_PDF,
+    PDF_VALIDATION_LIMIT,
     PDF_VALIDATOR_UNAVAILABLE,
     PdfValidationError,
-    validate_pdf_bytes,
+    verify_pdf,
 )
 from zotero_mcp.acquisition.resolver import resolve_access
 from zotero_mcp.acquisition.types import (
@@ -75,6 +75,7 @@ PROVENANCE_FAILURE_CODES = frozenset(
         ARTIFACT_SIZE_MISMATCH,
         INVALID_PDF,
         PDF_VALIDATOR_UNAVAILABLE,
+        PDF_VALIDATION_LIMIT,
     }
 )
 
@@ -115,10 +116,12 @@ def _bind_artifact(file_path, expected_size=None, *, require_size: bool = False)
             f"Artifact size on disk ({byte_count}) differs from reported size ({expected_size})",
         )
     try:
-        validate_pdf_bytes(body)
+        # The verdict is bound to this buffer's digest; bytes already validated in
+        # this acquisition (same digest) are not parsed a second time.
+        verdict = verify_pdf(body)
     except PdfValidationError as exc:
         raise _ProvenanceFailure(exc.code, exc.message) from None
-    return hashlib.sha256(body).hexdigest(), byte_count
+    return verdict.sha256, verdict.byte_count
 
 
 def _bind_receipt(file_path, result) -> tuple[str, int]:
@@ -420,7 +423,7 @@ async def acquire_paper(
             # Jobs bound before "selected" was persisted replay without resolver or license.
             provenance = _bridge_provenance(config, None, session_name, role, None, selected)
             if resolution is not None and resolution.identifier_type not in ("doi", "arxiv"):
-                out = _owned_bridge_output(ctx, None, identifier, result, provenance, message, False)
+                out = await _owned_bridge_output(ctx, None, identifier, result, provenance, message, False)
                 if out["status"] == "complete":
                     out["zotero_ingest"] = {
                         "status": "skipped",
@@ -434,7 +437,9 @@ async def acquire_paper(
                     }
                     out["status"] = "partial"
                 return out
-            return _owned_bridge_output(ctx, resolution, identifier, result, provenance, message, effective_auto_ingest)
+            return await _owned_bridge_output(
+                ctx, resolution, identifier, result, provenance, message, effective_auto_ingest
+            )
 
     resolution = await resolve_access(identifier, config)
     if not resolution or not resolution.best_location:
@@ -477,7 +482,8 @@ async def acquire_paper(
         }
 
     try:
-        sha256, byte_count = _bind_artifact(
+        sha256, byte_count = await asyncio.to_thread(
+            _bind_artifact,
             getattr(download_result, "file_path", None),
             getattr(download_result, "size_bytes", None),
             require_size=True,
@@ -568,7 +574,7 @@ async def _acquire_via_bridge(
         if result.status == "complete" and result.file_path:
             provenance = _bridge_provenance(config, location, session_name, access_source, fallback_reason)
             if owner is not None:
-                return _owned_bridge_output(ctx, resolution, identifier, result, provenance, message, auto_ingest)
+                return await _owned_bridge_output(ctx, resolution, identifier, result, provenance, message, auto_ingest)
             return await _complete_bridge_download(
                 ctx, resolution, identifier, result, provenance, message, auto_ingest
             )
@@ -603,11 +609,11 @@ def _ingest_resolution(saved: dict) -> AccessResolution:
     )
 
 
-def _owned_bridge_output(ctx, resolution, identifier, result, provenance, message, auto_ingest):
+async def _owned_bridge_output(ctx, resolution, identifier, result, provenance, message, auto_ingest):
     # The owner reopens and hashes the final file and the producer verifies it again before accepted ACK.
     # The digest must equal the durable receipt; ingest then refuses any other bytes.
     try:
-        provenance.sha256, provenance.byte_count = _bind_receipt(result.file_path, result)
+        provenance.sha256, provenance.byte_count = await asyncio.to_thread(_bind_receipt, result.file_path, result)
     except _ProvenanceFailure as exc:
         return _bridge_failure(exc.code, exc.message)
     out = _build_bridge_output(provenance, message, result.file_path)
