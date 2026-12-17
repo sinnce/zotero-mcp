@@ -222,6 +222,8 @@ def _run_auto_ingest(ctx, resolution, file_path, identifier, provenance: Provena
         abstract=meta.get("abstract"),
         file_path=Path(file_path) if file_path else None,
         provenance=provenance,
+        # Every acquisition path validated the file as a PDF before ingest.
+        artifact_type="pdf",
     )
 
     if isinstance(result, PipelineError):

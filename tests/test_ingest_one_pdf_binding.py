@@ -96,8 +96,148 @@ def test_linked_pdf_child_counts_as_existing_pdf(tmp_path, link_mode):
 
     result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
 
-    assert result.attachment_error.code == "ATTACHMENT_EXISTS_DIFFERENT_BYTES"
+    assert result.attachment_error.code == "ATTACHMENT_EXISTS_LINKED"
     zot.create_items.assert_not_called()
+
+
+def _child(key, filename, content_type, body=None, link_mode="imported_file"):
+    child = _pdf_child(key, filename, body, md5=body is not None, link_mode=link_mode)
+    child["data"]["contentType"] = content_type
+    return child
+
+
+@pytest.mark.parametrize("artifact_type", [None, "pdf"], ids=["sniffed", "verified-type"])
+def test_pdf_named_bin_never_creates_a_second_pdf(tmp_path, artifact_type):
+    """Reviewer repro: a bridge snapshot keeps the staged basename new.bin; old.pdf exists."""
+    path = tmp_path / "new.bin"
+    path.write_bytes(NEW)
+    zot = _zot([_pdf_child("ATTACH01", "old.pdf", OLD)], {"ATTACH01": OLD})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path, artifact_type=artifact_type)
+
+    assert (result.attachment_status, result.attachment_error.code) == ("failed", "ATTACHMENT_EXISTS_DIFFERENT_BYTES")
+    zot.create_items.assert_not_called()
+    zot.upload_attachments.assert_not_called()
+
+
+def test_new_pdf_named_bin_is_created_as_a_pdf(tmp_path):
+    path = tmp_path / "new.bin"
+    path.write_bytes(NEW)
+    zot = _zot([], {})
+    zot.create_items.side_effect = lambda items: {"successful": {"0": {"key": items[0]["key"]}}}
+
+    ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path, artifact_type="pdf")
+
+    assert zot.create_items.call_args.args[0][0]["contentType"] == "application/pdf"
+
+
+def test_identical_bytes_under_untyped_name_are_reused(tmp_path):
+    """Reviewer repro P1-N1: paper.bin (application/octet-stream) holds the same bytes."""
+    path = tmp_path / "new.pdf"
+    path.write_bytes(OLD)
+    zot = _zot([_child("ATTACH01", "paper.bin", "application/octet-stream", OLD)], {"ATTACH01": OLD})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    assert (result.attachment_status, result.attachment_key) == ("stored", "ATTACH01")
+    zot.file.assert_called_with("ATTACH01")
+    zot.create_items.assert_not_called()
+    zot.upload_attachments.assert_not_called()
+
+
+def test_untyped_existing_pdf_without_digest_is_detected_by_its_bytes(tmp_path):
+    path = tmp_path / "new.pdf"
+    path.write_bytes(NEW)
+    zot = _zot([_child("BLOB0001", "download", "application/octet-stream")], {"BLOB0001": OLD})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    assert (result.attachment_key, result.attachment_error.code) == ("BLOB0001", "ATTACHMENT_EXISTS_DIFFERENT_BYTES")
+    zot.create_items.assert_not_called()
+
+
+def test_untyped_non_pdf_sibling_does_not_block_the_pdf(tmp_path):
+    path = tmp_path / "new.pdf"
+    path.write_bytes(NEW)
+    zot = _zot([_child("DATA0001", "data.bin", "application/octet-stream")], {"DATA0001": b"\x00raw data"})
+    zot.create_items.side_effect = lambda items: {"successful": {"0": {"key": items[0]["key"]}}}
+
+    ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    zot.create_items.assert_called_once()
+
+
+@pytest.mark.parametrize("link_mode", ["linked_file", "linked_url"])
+@pytest.mark.parametrize("filename, content_type", [("copy.pdf", "application/pdf"), ("copy.bin", "")])
+def test_linked_child_with_matching_digest_is_a_conflict_never_reused(tmp_path, link_mode, filename, content_type):
+    """Reviewer repro P1-N2: a linked_file with the same MD5 and readable bytes must not be certified."""
+    path = tmp_path / "new.pdf"
+    path.write_bytes(NEW)
+    zot = _zot([_child("LINKED01", filename, content_type, NEW, link_mode=link_mode)], {"LINKED01": NEW})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    assert result.attachment_status == "failed"
+    assert (result.attachment_key, result.attachment_error.code) == ("LINKED01", "ATTACHMENT_EXISTS_LINKED")
+    assert result.attachment_error.recoverable is False
+    zot.file.assert_not_called()
+    zot.create_items.assert_not_called()
+
+
+def test_linked_child_with_matching_digest_blocks_non_pdf_too(tmp_path):
+    path = tmp_path / "notes.txt"
+    path.write_bytes(b"plain text")
+    body = b"plain text"
+    zot = _zot([_child("LINKED01", "notes.txt", "text/plain", body, link_mode="linked_file")], {"LINKED01": body})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    assert result.attachment_error.code == "ATTACHMENT_EXISTS_LINKED"
+    zot.create_items.assert_not_called()
+
+
+def _run_with_deadline(function, seconds=10):
+    outcome = {}
+    worker = threading.Thread(target=lambda: outcome.update(value=function()), daemon=True)
+    worker.start()
+    worker.join(seconds)
+    assert not worker.is_alive(), "ingest blocked on the input file"
+    return outcome["value"]
+
+
+def test_fifo_input_fails_fast_without_reading(tmp_path):
+    import os
+
+    fifo = tmp_path / "paper.pdf"
+    os.mkfifo(fifo)
+    zot = _zot([], {})
+
+    result = _run_with_deadline(lambda: ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=fifo))
+
+    assert result.attachment_error.code == "ATTACHMENT_FILE_UNAVAILABLE"
+    zot.upload_attachments.assert_not_called()
+
+
+def test_device_input_is_refused_not_hashed_forever(tmp_path):
+    zot = _zot([], {})
+
+    result = _run_with_deadline(
+        lambda: ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=ingest_module.Path("/dev/zero"))
+    )
+
+    assert result.attachment_error.code == "ATTACHMENT_FILE_UNAVAILABLE"
+
+
+def test_oversized_input_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(ingest_module, "_MAX_INGEST_BYTES", len(NEW) - 1)
+    path = tmp_path / "new.pdf"
+    path.write_bytes(NEW)
+    zot = _zot([], {})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    assert result.attachment_error.code == "ATTACHMENT_FILE_UNAVAILABLE"
+    zot.upload_attachments.assert_not_called()
 
 
 def test_legacy_pdf_without_md5_and_other_bytes_is_a_conflict(tmp_path):
@@ -381,5 +521,6 @@ def test_durable_output_passes_its_binding_to_ingest(tmp_path, monkeypatch):
         acquire_module._owned_bridge_output(None, _resolution(), DOI, result, ProvenanceMetadata(), "Downloaded", True)
     )
     assert out["status"] == "complete"
+    assert seen["artifact_type"] == "pdf"
     assert seen["provenance"].sha256 == hashlib.sha256(NEW).hexdigest()
     assert seen["provenance"].byte_count == len(NEW)
