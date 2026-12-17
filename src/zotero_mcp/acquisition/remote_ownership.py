@@ -147,22 +147,19 @@ class RemoteOwnershipStore:
         )
 
     def _pin_row(self, root, row: dict | None, request_id: str) -> dict | None:
-        with _child(root, "rows", create=True) as rows:
+        """Read (or create once) the pinned row. Callers hold ``_locked()``."""
+        with _child(root, "rows", create=True) as rows, _child(root, "partial", create=True) as partial:
             name = request_id + ".json"
+            temp = request_id + ".row.part"
+            # A publish killed before its link leaves the temp (O_EXCL would refuse
+            # the retry); one killed after the link leaves a second name on the row.
+            _clean_partial(partial, temp, rows, name)
             saved = _proof(rows, name)
             if saved is None:
                 if row is None:
                     return None
                 body = canonical(self._row_record(row))
-                with _child(root, "partial", create=True) as partial:
-                    _publish(
-                        partial,
-                        request_id + ".row.part",
-                        rows,
-                        name,
-                        lambda fd: _write_all(fd, body),
-                        time.monotonic() + 30,
-                    )
+                _publish(partial, temp, rows, name, lambda fd: _write_all(fd, body), time.monotonic() + 30)
                 saved = _proof(rows, name)
                 _check(saved is not None)
             obj, raw = saved

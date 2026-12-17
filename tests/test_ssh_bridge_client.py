@@ -432,6 +432,72 @@ def test_bad_fetched_bytes_never_become_an_owned_object(owner, body, code):
     assert os.listdir(owner / "receipts") == []
 
 
+KILL_AT_LINK = r"""
+import json, os, signal, sys
+from pathlib import Path
+from zotero_mcp.acquisition.bridge_client import BridgeDownloadResult
+from zotero_mcp.acquisition.remote_ownership import RemoteOwnershipStore
+
+args = json.loads(sys.argv[1])
+real = os.link
+
+
+def link(src, dst, **kwargs):
+    hit = src == args["temp"]
+    if hit and args["when"] == "before":
+        os.kill(os.getpid(), signal.SIGKILL)
+    real(src, dst, **kwargs)
+    if hit and args["when"] == "after":
+        os.kill(os.getpid(), signal.SIGKILL)
+
+
+os.link = link
+body = Path(args["body"]).read_bytes()
+
+
+def fetch(row, write):
+    write(body)
+    return {}
+
+
+store = RemoteOwnershipStore(Path(args["owner"]), "pkb-mac", "linux-owner", policy_sha256=args["policy"], fetch=fetch)
+store.adopt(BridgeDownloadResult(**args["result"]))
+"""
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize("record", ["row", "intent", "pdf", "receipt"])
+def test_a_kill_on_either_side_of_a_publish_link_is_recovered(owner, tmp_path, record, when):
+    """SIGKILL around ``os.link`` of each owner record (row, intent, object, receipt=R3); no ``finally`` runs."""
+    import dataclasses
+
+    store, result, _ = staged(owner)
+    body = tmp_path / "body.pdf"
+    body.write_bytes(PDF)
+    temp = (result.request_id if record == "row" else result.transfer_id) + f".{record}.part"
+    args = {
+        "temp": temp,
+        "when": when,
+        "owner": str(owner),
+        "policy": POLICY,
+        "body": str(body),
+        "result": dataclasses.asdict(result),
+    }
+    child = subprocess.run([sys.executable, "-c", KILL_AT_LINK, json.dumps(args)], capture_output=True, timeout=60)
+    assert child.returncode == -9, child.stderr.decode()[-2000:]
+    assert temp in os.listdir(owner / "partial")  # the killed publish left its temp behind
+    if record == "row":
+        linked = (owner / "rows" / (result.request_id + ".json")).exists()
+        assert linked == (when == "after")
+    receipt = store.adopt(result)
+    assert Path(receipt.object_path).read_bytes() == PDF
+    assert store.resume_if_admitted(result.request_id) == receipt
+    assert os.listdir(owner / "partial") == []
+    for folder in ("rows", "intents", "receipts", "objects"):
+        names = os.listdir(owner / folder)
+        assert len(names) == 1 and os.stat(owner / folder / names[0]).st_nlink == 1
+
+
 def test_expired_transfer_is_never_admitted(owner):
     late = lambda: datetime(2099, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=1)  # noqa: E731
     store, result, chunks = staged(owner, now=late)
