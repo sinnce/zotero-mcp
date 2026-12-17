@@ -339,3 +339,41 @@ def test_single_pdf_readback_refuses_a_second_pdf(tmp_path):
         )
     with pytest.raises(ValueError):
         ingest_module.single_pdf_readback(zot, "PARENT01", "PDFAAAAA", "0" * 64, 1)
+
+
+def _parent_with(zot, child):
+    zot.create_items([{"key": "PARENT01", "itemType": "journalArticle", "DOI": DOI, "title": TITLE}])
+    zot.create_items([{"key": "CHILD001", "itemType": "attachment", "parentItem": "PARENT01", **child}])
+
+
+def test_preflight_counts_an_undeclared_child_whose_bytes_are_a_pdf(tmp_path):
+    import base64
+
+    zot = FakeZotero(tmp_path / "z.json")
+    _parent_with(zot, {"linkMode": "imported_file", "contentType": "application/octet-stream", "filename": "x.bin"})
+    data = zot._load()
+    data["files"]["CHILD001"] = base64.b64encode(pdf()).decode()
+    zot._save(data)
+    found = ingest_module.verified_pdf_preflight(zot, DOI.upper())
+    assert found["attachment_key"] == "CHILD001" and found["sha256"] == hashlib.sha256(pdf()).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "child",
+    [
+        {"linkMode": "linked_file", "contentType": "application/pdf", "filename": "x.pdf"},  # outside storage
+        {"linkMode": "imported_file", "contentType": "application/pdf", "filename": "x.pdf"},  # no stored file
+    ],
+)
+def test_preflight_refuses_a_pdf_it_cannot_read(tmp_path, child):
+    zot = FakeZotero(tmp_path / "z.json")
+    _parent_with(zot, child)
+    with pytest.raises(ValueError):
+        ingest_module.verified_pdf_preflight(zot, DOI)
+
+
+def test_preflight_ignores_notes_and_non_pdf_children(tmp_path):
+    zot = FakeZotero(tmp_path / "z.json")
+    _parent_with(zot, {"linkMode": "imported_file", "contentType": "text/html", "filename": "snapshot.html"})
+    assert ingest_module.verified_pdf_preflight(zot, DOI) is None
+    assert ingest_module.verified_pdf_preflight(zot, "10.1109/other") is None
