@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import OrderedDict
@@ -64,23 +65,35 @@ class PdfVerdict:
 _VERDICTS: OrderedDict[str, PdfVerdict] = OrderedDict()
 
 
+# MuPDF diagnostics that mean the file's structure or a content stream is broken
+# (as opposed to benign notes such as a substituted font or a repaired outline tree).
+_STRUCTURAL_DIAGNOSTIC = re.compile(
+    r"repairing PDF document|syntax error|format error|cannot load|cannot find object|object out of range|"
+    r"expected '?obj|zlib|flate|premature end|unexpected end|invalid xref|broken xref|corrupt",
+    re.IGNORECASE,
+)
+
+
 def _inspect(body: bytes) -> int:
     import pymupdf
 
     # MuPDF prints input-controlled diagnostics; keep them out of any output.
     pymupdf.TOOLS.mupdf_display_errors(False)
     pymupdf.TOOLS.mupdf_display_warnings(False)
+    pymupdf.TOOLS.reset_mupdf_warnings()
     with pymupdf.open(stream=body, filetype="pdf") as document:
         if not document.is_pdf or document.is_repaired or document.needs_pass:
             raise PdfValidationError(INVALID_PDF)
         pages = document.page_count
         if pages < 1:
             raise PdfValidationError(INVALID_PDF)
-        # Every page must load. MuPDF silently repairs a malformed page reference
-        # while loading it, so the repair state is checked again afterwards.
+        # Every page is loaded and its content streams are interpreted (a display
+        # list runs the whole page). MuPDF silently repairs a damaged page or
+        # content-stream object while doing so, so the repair state and its
+        # diagnostics are checked afterwards.
         for number in range(pages):
-            document.load_page(number).bound()
-        if document.is_repaired:
+            document.load_page(number).get_displaylist()
+        if document.is_repaired or _STRUCTURAL_DIAGNOSTIC.search(pymupdf.TOOLS.mupdf_warnings() or ""):
             raise PdfValidationError(INVALID_PDF)
         return pages
 

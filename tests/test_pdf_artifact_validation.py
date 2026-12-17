@@ -90,6 +90,43 @@ def test_document_repaired_while_loading_a_middle_page_is_rejected():
     assert exc.value.code == pdf_validation.INVALID_PDF
 
 
+def _damaged_content_stream():
+    """Reviewer repro: the middle page's content-stream object header is damaged, length preserved."""
+    import re
+
+    import pymupdf
+
+    with pymupdf.open(stream=PDF, filetype="pdf") as document:
+        (xref,) = document[1].get_contents()
+    match = re.search(rb"\n%d 0 obj" % xref, PDF)
+    damaged = PDF[: match.start() + 1] + b"%d 0 xbj" % xref + PDF[match.end() :]
+    assert len(damaged) == len(PDF)
+    return damaged
+
+
+def test_damaged_page_content_stream_is_rejected():
+    with pytest.raises(pdf_validation.PdfValidationError) as exc:
+        pdf_validation.validate_pdf_bytes(_damaged_content_stream())
+    assert exc.value.code == pdf_validation.INVALID_PDF
+
+
+def test_corrupt_compressed_content_stream_is_rejected():
+    import pymupdf
+
+    with pymupdf.open(stream=PDF, filetype="pdf") as document:
+        (xref,) = document[1].get_contents()
+        document.update_stream(xref, b"BT /F1 12 Tf 72 72 Td (x) Tj ET" * 20, compress=True)
+        body = document.tobytes(no_new_id=True)
+    with pymupdf.open(stream=body, filetype="pdf") as document:
+        (xref,) = document[1].get_contents()
+        raw = document.xref_stream_raw(xref)
+    start = body.index(raw)
+    damaged = body[: start + 4] + bytes(b ^ 0xFF for b in raw[4:12]) + body[start + 12 :]
+    with pytest.raises(pdf_validation.PdfValidationError) as exc:
+        pdf_validation.validate_pdf_bytes(damaged)
+    assert exc.value.code == pdf_validation.INVALID_PDF
+
+
 @pytest.fixture
 def fresh_verdicts(monkeypatch):
     monkeypatch.setattr(pdf_validation, "_VERDICTS", type(pdf_validation._VERDICTS)())
