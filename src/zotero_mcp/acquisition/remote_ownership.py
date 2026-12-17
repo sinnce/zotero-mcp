@@ -48,6 +48,11 @@ from .bridge_requests import _record
 _ROW_KEYS = ("request_id", "transfer_id", "sha256", "size_bytes", "expires_at")
 
 
+def dispatch_record_name(request_id: str, kind: str) -> str:
+    """The SSH claim or answer record of a request in the owner requests directory."""
+    return f"{request_id}.ssh-{kind}.json"
+
+
 def canonical(record: dict) -> bytes:
     """Bytes of ``canonical()`` in the Mac ``bridge-transfer-owner.ts`` for a flat record.
 
@@ -124,7 +129,7 @@ class RemoteOwnershipStore:
         try:
             with (
                 self.requests_directory() as directory,
-                _record(directory, f"{request_id}.ssh-{kind}.json", proposed, 16384) as saved,
+                _record(directory, dispatch_record_name(request_id, kind), proposed, 16384) as saved,
             ):
                 return saved
         except BridgeOwnershipError:

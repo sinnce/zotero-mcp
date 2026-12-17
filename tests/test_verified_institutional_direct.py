@@ -158,7 +158,7 @@ def lab(tmp_path, monkeypatch):
         profile.write_text(json.dumps(data))
         profile.chmod(0o600)
 
-    async def run(ingest=True, zotero=None, **change):
+    async def run(ingest=True, zotero=None, bridge=None, **change):
         write(**change)
         config = AcquisitionConfig(auto_ingest=True, institutional_access=InstitutionalConfig(enabled=state.enabled))
         return await mode.acquire_verified_institutional(
@@ -167,7 +167,7 @@ def lab(tmp_path, monkeypatch):
             change.get("job_id", job),
             ingest,
             config,
-            AsyncBridgeClient(),
+            bridge or AsyncBridgeClient(),
             zotero=zotero or (lambda: (zot, zot)),
         )
 
@@ -912,3 +912,63 @@ async def test_concurrent_preflights_of_two_libraries_bind_the_job_once(lab, tmp
         gates[lab.zot.library_id][1].set()
         assert await in_a == changed  # the job is B's now: A's duplicate is not its answer
         assert lab.transport.calls == ["download", "fetch", "ack"] and empty.summary(DOI)["pdfs"] == 1
+
+
+def _empty_producer(tmp_path):
+    """A same-host producer whose journal legitimately has no row for the request."""
+    import sqlite3
+
+    producer = tmp_path / "producer"
+    for folder in (producer, producer / "stage"):
+        folder.mkdir(mode=0o700)
+    for name, sql in [
+        ("transfer-gate-v1.sqlite3", "CREATE TABLE gate_v1(id INTEGER PRIMARY KEY); INSERT INTO gate_v1 VALUES(1);"),
+        (
+            "transfers-v1.sqlite3",
+            "CREATE TABLE transfers(profile_id,request_id,transfer_id,state,stage_name,sha256,size_bytes,"
+            "expires_at,policy_sha256); CREATE VIEW transfer_adoption_v1 AS SELECT * FROM transfers;",
+        ),
+    ]:
+        with sqlite3.connect(producer / name) as db:
+            db.executescript(sql)
+        (producer / name).chmod(0o600)
+    return producer
+
+
+class LocalBridge:
+    """The same-host HTTP bridge of local transfer mode: it records every download it is sent."""
+
+    configured = True
+
+    def __init__(self):
+        self.calls = []
+
+    async def download(self, request):
+        from zotero_mcp.acquisition.bridge_client import BridgeDownloadResult
+
+        self.calls.append("download")
+        return BridgeDownloadResult(
+            status="failed", auth_state="ready", error_code="SESSION_BUSY", request_id=request.request_id
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_historical_ssh_claim_refuses_an_unbound_replay_in_local_mode(lab, tmp_path, monkeypatch):
+    """Review P1: an SSH claim with a lost reply, then the operator selects local transfer mode."""
+    lab.transport.download_errors.append("SESSION_BUSY")
+    assert (await lab.run())["error_code"] == "SESSION_BUSY"
+    job = lab.spec["job_id"]
+    for name in _requests(lab):  # keep only the historical SSH claim (and the job's commitments)
+        if name.startswith(job + ".institutional-") or name.endswith(".ssh-answer.json"):
+            (lab.owner / "requests" / name).unlink()
+    claims = [n for n in _requests(lab) if n.endswith(".ssh-claim.json")]
+    assert len(claims) == 1 and not [n for n in _requests(lab) if ".institutional-" in n or ".ssh-answer" in n]
+    producer = _empty_producer(tmp_path)
+    monkeypatch.setenv("ZOTERO_BRIDGE_TRANSFER_MODE", "local")
+    monkeypatch.setenv("ZOTERO_BRIDGE_TRANSFER_PRODUCER_ROOT", str(producer))
+    local = LocalBridge()
+    for ingest in (True, False):
+        result = await lab.run(ingest=ingest, bridge=local)
+        assert result == {"status": "failed", "error_code": "ZOTERO_DESTINATION_UNKNOWN"}
+    assert local.calls == [] and lab.transport.calls == ["download"]
+    assert not [n for n in _requests(lab) if ".institutional-" in n]  # nothing bound or claimed

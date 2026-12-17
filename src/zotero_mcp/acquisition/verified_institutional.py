@@ -33,6 +33,7 @@ from .institutional_identity import (
 )
 from .institutional_library import LibraryVerificationError
 from .pdf_validation import PDF_VALIDATION_LIMIT, PdfValidationError, verify_pdf
+from .remote_ownership import dispatch_record_name
 from .verified_bridge import VerifiedBridgeAcquisition, transfer_mode
 
 
@@ -489,16 +490,21 @@ async def _drain(task):
 
 
 def _has_prior_evidence(store, job, request_id):
-    """Any dispatch, claim, response, ownership or ACK record of this job or its request."""
+    """Any dispatch, claim, response, ownership or ACK record of this job or its request.
+
+    SSH claims and answers live in the owner requests directory both stores
+    share, so they count whichever transfer mode is selected now.
+    """
     if any(
         _event(store, job, kind) is not None
         for kind in ("dispatch", "response", "article", "verdict", "ack", "library", "cleanup")
     ):
         return True
-    if hasattr(store, "dispatch_record") and any(
-        store.dispatch_record(request_id, kind) is not None for kind in ("claim", "answer")
-    ):
-        return True
+    with store.requests_directory() as directory:
+        for kind in ("claim", "answer"):
+            with _record(directory, dispatch_record_name(request_id, kind), None, 16384) as saved:
+                if saved is not None:
+                    return True
     return bool(hasattr(store, "lookup_transfer_id") and store.lookup_transfer_id(request_id))
 
 
