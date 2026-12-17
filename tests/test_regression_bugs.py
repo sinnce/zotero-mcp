@@ -2,6 +2,7 @@
 
 Each test prevents a specific bug from reappearing.
 """
+import asyncio
 
 import json
 
@@ -107,9 +108,9 @@ class TestMergeTrashMethod:
         fake = self._setup(monkeypatch)
         ctx = DummyContext()
 
-        server.merge_duplicates(
+        asyncio.run(server.merge_duplicates(
             keeper_key="KEEP", duplicate_keys=["DUP1"], confirm=True, ctx=ctx
-        )
+        ))
 
         # update_item should NOT have been called with any "deleted" field
         for call in fake.update_calls:

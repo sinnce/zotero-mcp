@@ -58,6 +58,10 @@ class FakeZotero:
         self.library_id = "12345"
         self.library_type = "user"
 
+    def default_headers(self):
+        # pyzotero's authenticated request headers; raw writes must reuse them.
+        return {"Zotero-API-Version": "3", "Zotero-API-Key": "fake-api-key"}
+
     def item(self, item_key):
         for it in self._items:
             if it.get("key") == item_key:
