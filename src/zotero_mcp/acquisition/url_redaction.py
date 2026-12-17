@@ -1,15 +1,18 @@
-"""Display-safe URLs: structure is kept, credentials and signed parameters are not."""
+"""Display-safe URLs and identifiers: structure is kept, credentials and signed parameters are not."""
 
 from __future__ import annotations
 
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
+
+_MAX_DISPLAY = 200
 
 
 def redact_url(url: str) -> str:
-    """Return ``url`` without userinfo or fragment and with every query value redacted.
+    """Return ``url`` with scheme, host, port and path only.
 
-    Query values routinely carry signatures, tokens and session ids, so only
-    the parameter names are kept. An unparsable value is never echoed.
+    Userinfo, the whole query and the fragment are dropped: query strings carry
+    signatures, tokens and session ids, sometimes as bare values. An unparsable
+    value is never echoed.
     """
     try:
         parts = urlsplit(url)
@@ -22,5 +25,20 @@ def redact_url(url: str) -> str:
     if ":" in host:
         host = f"[{host}]"
     netloc = f"{host}:{port}" if port else host
-    query = urlencode([(name, "REDACTED") for name, _ in parse_qsl(parts.query, keep_blank_values=True)])
-    return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))[:_MAX_DISPLAY]
+
+
+def redact_identifier(raw) -> str:
+    """A bounded, display-safe form of a caller-supplied paper identifier."""
+    from .identifier import NormalizationError, normalize
+
+    text = str(raw or "").strip()
+    try:
+        canonical = normalize(text)
+    except NormalizationError:
+        canonical = None
+    if canonical is not None and canonical.type != "url":
+        return f"{canonical.type}:{canonical.value}"[:_MAX_DISPLAY]
+    if canonical is not None or "://" in text or text.lower().startswith(("http:", "https:")):
+        return redact_url(text)
+    return "<unparsed identifier>"

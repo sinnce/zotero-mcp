@@ -474,7 +474,9 @@ async def _acquire_paper(ctx, config, identifier, session_name, auto_ingest, bri
 
     resolution = await resolve_access(identifier, config)
     if not resolution or not resolution.best_location:
-        return {"status": "failed", "message": f"Could not resolve: {identifier}"}
+        from zotero_mcp.acquisition.url_redaction import redact_identifier
+
+        return {"status": "failed", "message": f"Could not resolve: {redact_identifier(identifier)}"}
     location = resolution.best_location
     # Provenance must come from THIS acquisition's actually selected location.
     if not getattr(location, "resolver_name", None) or not getattr(location, "url", None):

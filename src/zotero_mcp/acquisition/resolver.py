@@ -119,9 +119,11 @@ async def resolve_access(
     try:
         canonical = normalize(identifier)
     except NormalizationError as e:
+        from .url_redaction import redact_identifier
+
         return AccessResolution(
             identifier_type="unknown",
-            identifier_value=identifier,
+            identifier_value=redact_identifier(identifier),
             metadata={"error": str(e)},
         )
 
