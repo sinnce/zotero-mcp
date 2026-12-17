@@ -690,7 +690,8 @@ def test_ingest_persists_owner_computed_sha256_and_byte_count(tmp_path):
     )
     result = ingest_paper(zot, zot, title="Persist", doi=DOI, file_path=artifact, provenance=prov)
     assert isinstance(result, IngestResult)
-    assert result.provenance is prov
+    # The recorded binding is recomputed from the attached file and equals the acquisition's.
+    assert result.provenance == prov
     extra = zot.create_items.call_args_list[0][0][0][0]["extra"]
     assert extra.startswith("[Paper Ingest Provenance]")
     assert "resolver_name: pmc_oa" in extra

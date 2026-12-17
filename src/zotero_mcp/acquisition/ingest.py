@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import mimetypes
+import os
 import re
+from contextlib import contextmanager
 from pathlib import Path
 
 from pyzotero.errors import RequestEntityTooLargeError, ResourceNotFoundError
@@ -98,30 +101,87 @@ def _create(zot, data, expected_key, matches):
     raise ValueError("Zotero item creation could not be confirmed")
 
 
-def _file_hashes(path):
+@dataclasses.dataclass(frozen=True)
+class _Artifact:
+    """One immutable binding of the file to ingest: every check uses these values."""
+
+    sha256: str
+    md5: str
+    byte_count: int
+
+
+def _file_hashes(path) -> _Artifact:
     sha256 = hashlib.sha256()
     md5 = hashlib.md5(usedforsecurity=False)
+    byte_count = 0
     with path.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             sha256.update(block)
             md5.update(block)
-    return sha256.hexdigest(), md5.hexdigest()
+            byte_count += len(block)
+    return _Artifact(sha256.hexdigest(), md5.hexdigest(), byte_count)
 
 
 class _AttachmentBytesMismatch(ValueError):
     pass
 
 
-def _stored(zot, key, sha256):
+def _stored(zot, key, artifact: _Artifact):
+    """Read the persisted bytes back; True only for exactly the bound artifact."""
     try:
         body = zot.file(key)
     except ResourceNotFoundError:
         return False
     if not isinstance(body, bytes):
         raise ValueError("Zotero attachment file response was not bytes")
-    if hashlib.sha256(body).hexdigest() != sha256:
+    if len(body) != artifact.byte_count or hashlib.sha256(body).hexdigest() != artifact.sha256:
         raise _AttachmentBytesMismatch("Zotero attachment has different bytes")
     return True
+
+
+class _LibraryBusy(Exception):
+    pass
+
+
+def _lock_root() -> Path:
+    configured = os.environ.get("ZOTERO_MCP_LOCK_DIR")
+    if configured:
+        return Path(configured)
+    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(state) / "zotero-mcp" / "ingest-locks"
+
+
+@contextmanager
+def _parent_lock(zot, parent):
+    """Serialize attachment writes for one parent in one library across processes.
+
+    A concurrent writer for the same parent gets ``_LibraryBusy`` instead of
+    racing the inventory; a retry then finds and verifies the stored PDF.
+    """
+    try:
+        import fcntl
+    except ImportError:  # Non-POSIX: the inventory and deterministic key still apply.
+        yield
+        return
+    identity = [
+        str(getattr(zot, "endpoint", "")),
+        str(getattr(zot, "library_type", "")),
+        str(getattr(zot, "library_id", "")),
+        parent,
+    ]
+    root = _lock_root()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    name = hashlib.sha256(json.dumps(identity).encode()).hexdigest() + ".lock"
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(root / name, flags, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise _LibraryBusy() from None
+        yield
+    finally:
+        os.close(fd)  # closing the descriptor releases the lock
 
 
 def _attachment_error(result, code, message, *, recoverable=True):
@@ -130,17 +190,34 @@ def _attachment_error(result, code, message, *, recoverable=True):
     return result
 
 
-def _attach(zot, result, path):
-    try:
-        if not path.is_file():
-            raise OSError("Missing file")
-        sha256, md5 = _file_hashes(path)
-    except OSError:
-        return _attachment_error(result, "ATTACHMENT_FILE_UNAVAILABLE", "The requested file could not be read.")
+def _is_pdf_child(data, parent):
+    return (
+        data.get("itemType") == "attachment"
+        and data.get("parentItem") == parent
+        and (data.get("contentType") == "application/pdf" or data.get("filename", "").lower().endswith(".pdf"))
+    )
 
+
+def _attach(zot, result, path, artifact: _Artifact | None):
+    if artifact is None:
+        return _attachment_error(result, "ATTACHMENT_FILE_UNAVAILABLE", "The requested file could not be read.")
+    try:
+        with _parent_lock(zot, result.item_key):
+            return _attach_locked(zot, result, path, artifact)
+    except _LibraryBusy:
+        return _attachment_error(
+            result, "ZOTERO_LIBRARY_BUSY", "Another ingest is writing an attachment for this item; retry."
+        )
+    except OSError:
+        return _attachment_error(result, "ATTACHMENT_UNVERIFIED", "The ingest lock could not be acquired.")
+
+
+def _attach_locked(zot, result, path, artifact: _Artifact):
     parent = result.item_key
+    sha256, md5 = artifact.sha256, artifact.md5
     expected_key = _key("ordinary-ingest-attachment", parent, sha256)
     content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    is_pdf = content_type == "application/pdf"
 
     def matches(data):
         return (
@@ -151,27 +228,42 @@ def _attach(zot, result, path):
         )
 
     try:
-        candidates = [
-            data
-            for data in _records(zot, zot.children, parent)
-            if data.get("itemType") == "attachment"
-            and data.get("parentItem") == parent
-            and data.get("linkMode") in ("imported_file", "imported_url")
-            and (
-                data["key"] == expected_key
-                or data.get("filename") == path.name
-                or data.get("md5") == md5
-                # A renamed retry can be the same legacy partial write.
-                or (
-                    content_type == "application/pdf"
-                    and not data.get("md5")
-                    and (
-                        data.get("contentType") == "application/pdf"
-                        or data.get("filename", "").lower().endswith(".pdf")
+        children = list(_records(zot, zot.children, parent))
+        if is_pdf:
+            # One PDF per parent: inventory every PDF child, whatever its link mode.
+            pdfs = [data for data in children if _is_pdf_child(data, parent)]
+            ours = [data for data in pdfs if data["key"] == expected_key or data.get("md5") == md5]
+            others = [data for data in pdfs if data not in ours]
+            for data in others:
+                if data.get("md5") or data.get("linkMode") not in ("imported_file", "imported_url"):
+                    result.attachment_key = data["key"]
+                    return _attachment_error(
+                        result,
+                        "ATTACHMENT_EXISTS_DIFFERENT_BYTES",
+                        "The item already has a different PDF; nothing was written.",
+                        recoverable=False,
                     )
-                )
-            )
-        ]
+                # No recorded digest: only the stored bytes can tell.
+                result.attachment_key = data["key"]
+                if _stored(zot, data["key"], artifact):
+                    ours.append(data)
+                else:
+                    return _attachment_error(
+                        result,
+                        "ATTACHMENT_CONFLICT",
+                        "The item has a PDF attachment whose bytes cannot be verified.",
+                        recoverable=False,
+                    )
+            candidates = ours
+        else:
+            candidates = [
+                data
+                for data in children
+                if data.get("itemType") == "attachment"
+                and data.get("parentItem") == parent
+                and data.get("linkMode") in ("imported_file", "imported_url")
+                and (data["key"] == expected_key or data.get("filename") == path.name or data.get("md5") == md5)
+            ]
         if len(candidates) > 1:
             return _attachment_error(
                 result, "ATTACHMENT_CONFLICT", "Multiple Zotero attachments match the file.", recoverable=False
@@ -179,7 +271,7 @@ def _attach(zot, result, path):
         if candidates:
             child = candidates[0]
             result.attachment_key = child["key"]
-            if _stored(zot, child["key"], sha256):
+            if _stored(zot, child["key"], artifact):
                 result.attachment_status = "stored"
                 return result
             if child["key"] != expected_key or not matches(child) or child.get("md5"):
@@ -206,7 +298,7 @@ def _attach(zot, result, path):
     except _AttachmentBytesMismatch:
         return _attachment_error(
             result,
-            "ATTACHMENT_CONFLICT",
+            "ATTACHMENT_EXISTS_DIFFERENT_BYTES" if is_pdf else "ATTACHMENT_CONFLICT",
             "The existing attachment contains different bytes.",
             recoverable=False,
         )
@@ -224,7 +316,8 @@ def _attach(zot, result, path):
         pass
 
     try:
-        if _stored(zot, result.attachment_key, sha256):
+        # Readback must match the same binding that was checked before writing.
+        if _stored(zot, result.attachment_key, artifact):
             result.attachment_status = "stored"
             return result
     except Exception:
@@ -245,9 +338,42 @@ def ingest_paper(
     abstract: str | None = None,
     file_path: Path | None = None,
     provenance: ProvenanceMetadata | None = None,
+    caller_assertions: dict[str, str] | None = None,
 ) -> IngestResult | PipelineError:
+    """Create or reuse the Zotero item and attach ``file_path``.
+
+    ``provenance`` comes from a trusted acquisition. Its ``sha256`` and
+    ``byte_count``, when set, are the acquisition's artifact binding: the file
+    is hashed once here and nothing is written if it differs. The recorded
+    digest is always the one computed here. ``caller_assertions`` are
+    unverified claims; they are recorded under a ``caller_asserted_`` prefix
+    and never as provenance.
+    """
     if provenance is None:
         provenance = ProvenanceMetadata()
+
+    artifact = None
+    if file_path is not None:
+        try:
+            artifact = _file_hashes(Path(file_path))
+        except OSError:
+            artifact = None
+    if artifact is not None and (
+        (provenance.sha256 is not None and provenance.sha256 != artifact.sha256)
+        or (provenance.byte_count is not None and provenance.byte_count != artifact.byte_count)
+    ):
+        return PipelineError(
+            step="ingest",
+            code="ARTIFACT_BINDING_MISMATCH",
+            message="The file differs from the acquired artifact; nothing was written.",
+            recoverable=False,
+        )
+    # Only digests computed from the bytes being attached are ever recorded.
+    provenance = dataclasses.replace(
+        provenance,
+        sha256=artifact.sha256 if artifact else None,
+        byte_count=artifact.byte_count if artifact else None,
+    )
 
     doi_identity = doi.strip().casefold() if doi else None
     arxiv_identity = re.sub(r"v[0-9]+$", "", arxiv_id.strip(), flags=re.IGNORECASE) if arxiv_id else None
@@ -274,7 +400,7 @@ def ingest_paper(
             return _attachment_error(
                 result, "ATTACHMENT_WRITE_ITEM_UNAVAILABLE", "The existing item was only found on the read client."
             )
-        return _attach(write_zot, result, Path(file_path))
+        return _attach(write_zot, result, Path(file_path), artifact)
 
     try:
         template = write_zot.item_template("journalArticle")
@@ -314,6 +440,9 @@ def ingest_paper(
         val = getattr(provenance, field, None)
         if val is not None:
             prov_lines.append(f"{field}: {val}")
+    for field, value in sorted((caller_assertions or {}).items()):
+        if re.fullmatch(r"[a-z_]{1,40}", field) and isinstance(value, str) and value.strip():
+            prov_lines.append(f"caller_asserted_{field}: {' '.join(value.split())[:200]}")
     if arxiv_identity:
         prov_lines.insert(0, f"arXiv: {arxiv_identity}")
     template["extra"] = "\n".join(prov_lines)
@@ -341,7 +470,7 @@ def ingest_paper(
 
     result = IngestResult(item_key=item_key, provenance=provenance)
     if file_path is not None:
-        _attach(write_zot, result, Path(file_path))
+        _attach(write_zot, result, Path(file_path), artifact)
         if result.attachment_error and not expected_key:
             result.attachment_error.recoverable = False
     return result

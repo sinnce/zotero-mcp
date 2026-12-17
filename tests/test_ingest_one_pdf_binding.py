@@ -1,0 +1,384 @@
+"""One PDF per parent, one artifact binding, and caller provenance kept separate from evidence."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import threading
+from importlib import import_module
+from unittest.mock import MagicMock
+
+import pytest
+from conftest import make_pdf
+from pyzotero.errors import ResourceNotFoundError
+from pyzotero.zotero import Zotero
+
+from zotero_mcp.acquisition import ingest as ingest_module
+from zotero_mcp.acquisition.ingest import ingest_paper
+from zotero_mcp.acquisition.types import PipelineError, ProvenanceMetadata
+from zotero_mcp.tools import ingest_paper_to_zotero as ingest_tool
+
+DOI = "10.1234/paper"
+OLD = make_pdf("publisher copy A")
+NEW = make_pdf("publisher copy B")
+
+
+@pytest.fixture(autouse=True)
+def _private_lock_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZOTERO_MCP_LOCK_DIR", str(tmp_path / "locks"))
+
+
+def _pdf_child(key, filename, body=None, md5=True, link_mode="imported_file"):
+    data = {
+        "key": key,
+        "itemType": "attachment",
+        "parentItem": "EXISTING",
+        "linkMode": link_mode,
+        "contentType": "application/pdf",
+        "filename": filename,
+    }
+    if md5 and body is not None:
+        data["md5"] = hashlib.md5(body).hexdigest()
+    return {"data": data}
+
+
+def _zot(children, files):
+    zot = MagicMock()
+    # The lock is keyed by library identity and parent, like a real pyzotero client.
+    zot.endpoint, zot.library_type, zot.library_id = "https://api.zotero.org", "users", "12345"
+    zot.request.headers = {}
+    zot.top.return_value = [{"data": {"key": "EXISTING", "DOI": DOI}}]
+    zot.children.return_value = children
+
+    def file(key):
+        if key not in files:
+            raise ResourceNotFoundError()
+        return files[key]
+
+    zot.file.side_effect = file
+    return zot
+
+
+def test_retry_with_other_publisher_copy_never_creates_second_pdf(tmp_path):
+    """Reviewer repro: old.pdf exists; a retry resolves new.pdf with different bytes."""
+    path = tmp_path / "new.pdf"
+    path.write_bytes(NEW)
+    zot = _zot([_pdf_child("ATTACH01", "old.pdf", OLD)], {"ATTACH01": OLD})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    assert result.attachment_status == "failed"
+    assert result.attachment_error.code == "ATTACHMENT_EXISTS_DIFFERENT_BYTES"
+    assert result.attachment_error.recoverable is False
+    assert result.attachment_key == "ATTACH01"
+    zot.create_items.assert_not_called()
+    zot.upload_attachments.assert_not_called()
+
+
+def test_identical_pdf_under_other_name_is_reused(tmp_path):
+    path = tmp_path / "renamed.pdf"
+    path.write_bytes(OLD)
+    zot = _zot([_pdf_child("ATTACH01", "old.pdf", OLD)], {"ATTACH01": OLD})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    assert (result.attachment_status, result.attachment_key) == ("stored", "ATTACH01")
+    zot.create_items.assert_not_called()
+    zot.upload_attachments.assert_not_called()
+
+
+@pytest.mark.parametrize("link_mode", ["linked_file", "linked_url"])
+def test_linked_pdf_child_counts_as_existing_pdf(tmp_path, link_mode):
+    path = tmp_path / "new.pdf"
+    path.write_bytes(NEW)
+    zot = _zot([_pdf_child("LINKED01", "elsewhere.pdf", md5=False, link_mode=link_mode)], {})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    assert result.attachment_error.code == "ATTACHMENT_EXISTS_DIFFERENT_BYTES"
+    zot.create_items.assert_not_called()
+
+
+def test_legacy_pdf_without_md5_and_other_bytes_is_a_conflict(tmp_path):
+    path = tmp_path / "new.pdf"
+    path.write_bytes(NEW)
+    zot = _zot([_pdf_child("LEGACY01", "old.pdf", md5=False)], {"LEGACY01": OLD})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    assert result.attachment_error.code == "ATTACHMENT_EXISTS_DIFFERENT_BYTES"
+    zot.create_items.assert_not_called()
+    zot.upload_attachments.assert_not_called()
+
+
+def test_concurrent_writer_for_same_parent_gets_busy(tmp_path):
+    path = tmp_path / "paper.pdf"
+    path.write_bytes(NEW)
+    entered, release = threading.Event(), threading.Event()
+    zot = _zot([], {})
+    second = {}
+
+    def slow_children(*args, **kwargs):
+        entered.set()
+        release.wait(5)
+        return []
+
+    zot.children.side_effect = slow_children
+    zot.create_items.side_effect = RuntimeError("stop after the inventory")
+
+    def first_writer():
+        ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    thread = threading.Thread(target=first_writer)
+    thread.start()
+    try:
+        assert entered.wait(5)
+        other = _zot([], {})
+        second["result"] = ingest_paper(other, other, title="Paper", doi=DOI, file_path=path)
+    finally:
+        release.set()
+        thread.join(5)
+
+    assert second["result"].attachment_error.code == "ZOTERO_LIBRARY_BUSY"
+    assert second["result"].attachment_error.recoverable is True
+    other.create_items.assert_not_called()
+    other.upload_attachments.assert_not_called()
+
+
+def test_lock_is_scoped_to_library_and_parent(tmp_path, monkeypatch):
+    calls = []
+    real = ingest_module._parent_lock
+
+    def spy(zot, parent):
+        calls.append(parent)
+        return real(zot, parent)
+
+    monkeypatch.setattr(ingest_module, "_parent_lock", spy)
+    path = tmp_path / "paper.pdf"
+    path.write_bytes(OLD)
+    zot = _zot([_pdf_child("ATTACH01", "paper.pdf", OLD)], {"ATTACH01": OLD})
+    assert ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path).attachment_status == "stored"
+    assert calls == ["EXISTING"]
+    assert len(list((tmp_path / "locks").iterdir())) == 1
+
+
+def test_real_pyzotero_wire_retry_keeps_one_pdf(tmp_path):
+    """Wire-level: second ingest with different bytes under the same DOI adds no child."""
+    zot = Zotero("123", "group", "fixture-key")
+    http = import_module(type(zot.client).__module__.split(".")[0])
+    records, stored = [], {}
+    version = 1
+
+    def reply(body):
+        return http.Response(200, json=body, headers={"Total-Results": str(len(body)), "Last-Modified-Version": "1"})
+
+    def send(request):
+        nonlocal version
+        route, method = request.url.path, request.method
+        if route == "/groups/123/items/top":
+            return reply([{"data": {"key": "EXISTING", "itemType": "journalArticle", "DOI": DOI}}])
+        if route == "/groups/123/items/EXISTING/children":
+            return reply(records)
+        if route == "/groups/123/items" and method == "POST":
+            (draft,) = json.loads(request.content)
+            records.append({"key": draft["key"], "data": draft})
+            return reply({"successful": {"0": records[-1]}})
+        for record in records:
+            key = record["key"]
+            if route == f"/groups/123/items/{key}/file":
+                if method == "POST":
+                    stored[key] = OLD
+                    record["data"]["md5"] = hashlib.md5(OLD).hexdigest()
+                    return reply({"exists": 1})
+                if key in stored:
+                    return http.Response(200, content=stored[key], headers={"Content-Type": "application/pdf"})
+                return http.Response(404, text="missing")
+        raise AssertionError(f"Unexpected HTTP operation {method} {route}")
+
+    first_path, second_path = tmp_path / "a.pdf", tmp_path / "b.pdf"
+    first_path.write_bytes(OLD)
+    second_path.write_bytes(NEW)
+    zot.client.close()
+    with http.Client(transport=http.MockTransport(send)) as client:
+        zot.client = client
+        first = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=first_path)
+        second = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=second_path)
+
+    assert first.attachment_status == "stored"
+    assert second.attachment_error.code == "ATTACHMENT_EXISTS_DIFFERENT_BYTES"
+    assert len(records) == 1
+
+
+# --- P1-6: one artifact binding ------------------------------------------------------
+
+
+def test_file_that_differs_from_acquisition_binding_is_never_written(tmp_path):
+    path = tmp_path / "paper.pdf"
+    path.write_bytes(NEW)
+    prov = ProvenanceMetadata(resolver_name="unpaywall", sha256=hashlib.sha256(OLD).hexdigest(), byte_count=len(OLD))
+    zot = _zot([], {})
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path, provenance=prov)
+
+    assert isinstance(result, PipelineError)
+    assert result.code == "ARTIFACT_BINDING_MISMATCH"
+    zot.create_items.assert_not_called()
+    zot.upload_attachments.assert_not_called()
+
+
+def test_readback_must_match_the_same_binding(tmp_path):
+    path = tmp_path / "paper.pdf"
+    path.write_bytes(NEW)
+    zot = _zot([], {})
+
+    def create(items):
+        zot.children.return_value = [{"data": items[0]}]
+        return {"successful": {"0": {"key": items[0]["key"]}}}
+
+    zot.create_items.side_effect = create
+    # Zotero hands back other bytes than the ones that were bound and uploaded.
+    zot.file.side_effect = lambda key: OLD
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
+
+    assert result.attachment_status == "failed"
+    assert result.attachment_error.code == "ATTACHMENT_NOT_VERIFIED"
+
+
+def test_recorded_digest_is_computed_not_trusted(tmp_path):
+    path = tmp_path / "paper.pdf"
+    path.write_bytes(NEW)
+    zot = MagicMock()
+    zot.request.headers = {}
+    zot.top.return_value = []
+    zot.children.return_value = []
+    zot.item_template.return_value = {"itemType": "journalArticle"}
+    zot.create_items.side_effect = lambda items: {"successful": {"0": {"key": items[0]["key"]}}}
+    zot.file.side_effect = lambda key: NEW
+
+    result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path, provenance=ProvenanceMetadata())
+
+    extra = zot.create_items.call_args_list[0].args[0][0]["extra"]
+    assert f"sha256: {hashlib.sha256(NEW).hexdigest()}" in extra
+    assert f"byte_count: {len(NEW)}" in extra
+    assert result.provenance.sha256 == hashlib.sha256(NEW).hexdigest()
+
+
+# --- P1-5: caller-supplied provenance ----------------------------------------------
+
+
+def test_tool_never_records_caller_digest_or_authority_as_evidence(tmp_path, monkeypatch):
+    path = tmp_path / "unrelated.pdf"
+    path.write_bytes(NEW)
+    captured = {}
+
+    def fake_ingest(**kwargs):
+        captured.update(kwargs)
+        return ingest_module.IngestResult(item_key="ITEM0001")
+
+    monkeypatch.setattr(ingest_tool, "ingest_paper", fake_ingest)
+    monkeypatch.setattr(ingest_tool, "_get_write_client", lambda ctx: (MagicMock(), MagicMock()))
+    claims = "\n".join(
+        [
+            "resolver_name: unpaywall",
+            "license: cc-by",
+            "access_source: oa",
+            f"sha256: {'0' * 64}",
+            "byte_count: 12",
+            "artifact_type: pdf",
+            "has_fulltext: true",
+        ]
+    )
+    ingest_tool.ingest_paper_to_zotero(title="Paper", file_path=str(path), provenance=claims)
+
+    prov = captured["provenance"]
+    assert prov.sha256 is None and prov.byte_count is None
+    assert prov.resolver_name is None and prov.license is None and prov.access_source is None
+    assert (prov.artifact_type, prov.has_fulltext) == ("pdf", True)
+    assert captured["caller_assertions"] == {"resolver_name": "unpaywall", "license": "cc-by", "access_source": "oa"}
+
+
+def test_caller_assertions_are_labeled_in_the_item(tmp_path):
+    path = tmp_path / "paper.pdf"
+    path.write_bytes(NEW)
+    zot = MagicMock()
+    zot.request.headers = {}
+    zot.top.return_value = []
+    zot.children.return_value = []
+    zot.item_template.return_value = {"itemType": "journalArticle"}
+    zot.create_items.side_effect = lambda items: {"successful": {"0": {"key": items[0]["key"]}}}
+    zot.file.side_effect = lambda key: NEW
+
+    ingest_paper(
+        zot,
+        zot,
+        title="Paper",
+        doi=DOI,
+        file_path=path,
+        caller_assertions={"resolver_name": "unpaywall", "license": "cc-by"},
+    )
+
+    extra = zot.create_items.call_args_list[0].args[0][0]["extra"]
+    lines = extra.splitlines()
+    assert "caller_asserted_resolver_name: unpaywall" in lines
+    assert "caller_asserted_license: cc-by" in lines
+    assert not any(line.startswith(("resolver_name:", "license:")) for line in lines)
+
+
+# --- P1-6: acquisition side --------------------------------------------------------
+
+
+def _owned(tmp_path, body, declared_sha, declared_size):
+    from types import SimpleNamespace
+
+    owned = tmp_path / "owned.pdf"
+    owned.write_bytes(body)
+    return SimpleNamespace(file_path=str(owned), sha256=declared_sha, size_bytes=declared_size)
+
+
+def _resolution():
+    from zotero_mcp.acquisition.types import AccessLocation, AccessResolution
+
+    location = AccessLocation(url="", access_method="institutional")
+    return AccessResolution("doi", DOI, [location], location, {"title": "Paper"})
+
+
+@pytest.mark.parametrize(
+    "declared_sha, declared_size, code",
+    [
+        (hashlib.sha256(OLD).hexdigest(), len(NEW), "ARTIFACT_HASH_MISMATCH"),
+        (hashlib.sha256(NEW).hexdigest(), len(NEW) + 1, "ARTIFACT_SIZE_MISMATCH"),
+    ],
+    ids=["hash", "size"],
+)
+def test_durable_output_must_equal_its_receipt(tmp_path, monkeypatch, declared_sha, declared_size, code):
+    from zotero_mcp.tools import acquire_paper as acquire_module
+
+    ingest = MagicMock()
+    monkeypatch.setattr(acquire_module, "ingest_paper", ingest)
+    result = _owned(tmp_path, NEW, declared_sha, declared_size)
+    out = acquire_module._owned_bridge_output(
+        None, _resolution(), DOI, result, ProvenanceMetadata(), "Downloaded", True
+    )
+    assert (out["status"], out["error_code"]) == ("failed", code)
+    ingest.assert_not_called()
+
+
+def test_durable_output_passes_its_binding_to_ingest(tmp_path, monkeypatch):
+    from zotero_mcp.tools import acquire_paper as acquire_module
+
+    seen = {}
+
+    def fake_ingest(**kwargs):
+        seen.update(kwargs)
+        return ingest_module.IngestResult(item_key="ITEM0001", attachment_status="stored")
+
+    monkeypatch.setattr(acquire_module, "ingest_paper", fake_ingest)
+    monkeypatch.setattr(acquire_module, "_get_write_client", lambda ctx: (MagicMock(), MagicMock()))
+    result = _owned(tmp_path, NEW, hashlib.sha256(NEW).hexdigest(), len(NEW))
+    out = acquire_module._owned_bridge_output(
+        None, _resolution(), DOI, result, ProvenanceMetadata(), "Downloaded", True
+    )
+    assert out["status"] == "complete"
+    assert seen["provenance"].sha256 == hashlib.sha256(NEW).hexdigest()
+    assert seen["provenance"].byte_count == len(NEW)

@@ -16,6 +16,7 @@ from fastmcp import Context
 from zotero_mcp._app import mcp
 from zotero_mcp.acquisition.async_bridge_client import AsyncBridgeClient as BridgeClient
 from zotero_mcp.acquisition.bridge_client import (
+    ARTIFACT_HASH_MISMATCH,
     ARTIFACT_SNAPSHOT_FAILED,
     BRIDGE_AUTH_INVALID,
     BRIDGE_HEALTH_INVALID,
@@ -118,6 +119,15 @@ def _bind_artifact(file_path, expected_size=None, *, require_size: bool = False)
     except PdfValidationError as exc:
         raise _ProvenanceFailure(exc.code, exc.message) from None
     return hashlib.sha256(body).hexdigest(), byte_count
+
+
+def _bind_receipt(file_path, result) -> tuple[str, int]:
+    """Bind the file and require it to equal the bridge's declared sha256 and size."""
+    sha256, byte_count = _bind_artifact(file_path, getattr(result, "size_bytes", None))
+    declared = getattr(result, "sha256", None)
+    if declared is not None and declared != sha256:
+        raise _ProvenanceFailure(ARTIFACT_HASH_MISMATCH, "Artifact bytes differ from the bridge receipt")
+    return sha256, byte_count
 
 
 def _provenance_dict(provenance: ProvenanceMetadata) -> dict:
@@ -296,7 +306,7 @@ async def _complete_bridge_download(
             return _bridge_artifact_failure(error_code or ARTIFACT_SNAPSHOT_FAILED)
         try:
             # Bind the exact verified copy that is returned and ingested.
-            provenance.sha256, provenance.byte_count = await asyncio.to_thread(_bind_artifact, snapshot_path)
+            provenance.sha256, provenance.byte_count = await asyncio.to_thread(_bind_receipt, snapshot_path, result)
         except _ProvenanceFailure as exc:
             shutil.rmtree(artifact_dir, ignore_errors=True)
             return _bridge_failure(exc.code, exc.message)
@@ -547,8 +557,9 @@ def _ingest_resolution(saved: dict) -> AccessResolution:
 
 def _owned_bridge_output(ctx, resolution, identifier, result, provenance, message, auto_ingest):
     # The owner reopens and hashes the final file and the producer verifies it again before accepted ACK.
+    # The digest must equal the durable receipt; ingest then refuses any other bytes.
     try:
-        provenance.sha256, provenance.byte_count = _bind_artifact(result.file_path)
+        provenance.sha256, provenance.byte_count = _bind_receipt(result.file_path, result)
     except _ProvenanceFailure as exc:
         return _bridge_failure(exc.code, exc.message)
     out = _build_bridge_output(provenance, message, result.file_path)

@@ -10,6 +10,12 @@ from zotero_mcp.acquisition.bridge_client import BridgeDownloadResult
 _PDF_CACHE: dict = {}
 
 
+@pytest.fixture(autouse=True)
+def _ingest_lock_dir(tmp_path_factory, monkeypatch):
+    """Keep per-parent ingest locks out of the real user state directory."""
+    monkeypatch.setenv("ZOTERO_MCP_LOCK_DIR", str(tmp_path_factory.mktemp("ingest-locks")))
+
+
 def make_pdf(tag="synthetic", pages: int = 1) -> bytes:
     """Deterministic, structurally valid synthetic PDF (acquisition validates real structure)."""
     import pymupdf
