@@ -356,7 +356,8 @@ async def _cleanup_after_expiry(bridge, store, job, receipt, expires_at):
         reply = await bridge.cleanup(receipt.request_id, receipt.transfer_id)
     except Exception:  # Best effort; a later replay retries.
         return
-    if reply.get("state") in ("accepted", "expired"):
+    # Before the producer's own clock passes expires_at it only preserves the stage.
+    if reply.get("state") in ("accepted", "expired") and reply.get("preserved") == 0:
         record = {"request_id": receipt.request_id, "transfer_id": receipt.transfer_id, "state": reply["state"]}
         await asyncio.to_thread(_event, store, job, "cleanup", record)
 

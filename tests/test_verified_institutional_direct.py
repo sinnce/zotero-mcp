@@ -48,6 +48,7 @@ class Transport:
         self.body = body
         self.final_url = FINAL
         self.calls = []
+        self.cleanups = []
         self.config = SimpleNamespace(fetch_deadline=30)
         self.transfer = str(uuid.uuid4())
         self.expires = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat(timespec="milliseconds")
@@ -88,7 +89,7 @@ class Transport:
 
     def cleanup(self, request_id, transfer_id):
         self.calls.append("cleanup")
-        return {"state": "accepted"}
+        return self.cleanups.pop(0)
 
 
 @pytest.fixture
@@ -377,3 +378,18 @@ def test_preflight_ignores_notes_and_non_pdf_children(tmp_path):
     _parent_with(zot, {"linkMode": "imported_file", "contentType": "text/html", "filename": "snapshot.html"})
     assert ingest_module.verified_pdf_preflight(zot, DOI) is None
     assert ingest_module.verified_pdf_preflight(zot, "10.1109/other") is None
+
+
+@pytest.mark.asyncio
+async def test_cleanup_runs_after_expiry_and_is_recorded_only_once_the_stage_is_gone(lab, monkeypatch):
+    done = await lab.run()
+    assert "cleanup" not in lab.transport.calls  # before expires_at: never
+    real = mode._utcnow
+    monkeypatch.setattr(mode, "_utcnow", lambda: real() + timedelta(hours=1))
+    accepted = {"state": "accepted", "removed": 0, "quarantined": 0, "expired": 0}
+    # The Mac clock still trails: it preserved the stage, so the replay must try again later.
+    lab.transport.cleanups += [accepted | {"preserved": 1}, accepted | {"preserved": 0, "removed": 1}]
+    assert await lab.run() == done
+    assert await lab.run() == done
+    assert await lab.run() == done
+    assert lab.transport.calls.count("cleanup") == 2
