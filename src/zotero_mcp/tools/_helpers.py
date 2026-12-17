@@ -79,7 +79,9 @@ def _get_write_client(ctx):
         override = _client.get_active_library()
         if override:
             web_zot.library_id = override.get("library_id", web_zot.library_id)
-            web_zot.library_type = override.get("library_type", web_zot.library_type)
+            library_type = override.get("library_type", web_zot.library_type)
+            # PyZotero's constructor turns "user"/"group" into the URL form "users"/"groups".
+            web_zot.library_type = library_type + "s" if library_type in ("user", "group") else library_type
         return read_zot, web_zot
     raise ValueError(
         "Cannot perform write operations in local-only mode. "
