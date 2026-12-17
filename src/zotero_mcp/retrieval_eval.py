@@ -258,6 +258,8 @@ def _fill_queries(suite, cache, max_cost_usd, price_per_million_tokens, model, d
         embedder = GeminiEmbeddingFunction(
             model_name=model, api_key=api_key, base_url=GEMINI_DIRECT_ENDPOINT.removesuffix("/v1beta"), max_attempts=1
         )
+    # The pinned route also excludes the OpenRouter quota fallback.
+    embedder.openrouter_api_key = None
     for text in misses:
         for attempt in range(3):
             charge = estimates[text] * unit

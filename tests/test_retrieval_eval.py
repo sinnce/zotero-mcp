@@ -92,6 +92,22 @@ def test_fill_only_misses_and_production_function(tmp_path, monkeypatch):
         assert "test-secret" not in (tmp_path / "cache" / "query-vectors.json").read_text()
 
 
+def test_query_fill_never_falls_back_to_openrouter(tmp_path, monkeypatch):
+    suite = suite_file(tmp_path)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-secret")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-fallback-key")
+    monkeypatch.setattr(ev.time, "sleep", lambda seconds: None)
+    with (
+        patch("google.genai.Client") as client,
+        patch("urllib.request.urlopen", side_effect=AssertionError("OpenRouter must not be called")) as urlopen,
+    ):
+        client.return_value.models.embed_content.side_effect = RuntimeError("429 RESOURCE_EXHAUSTED")
+        with pytest.raises(RuntimeError, match="three attempts"):
+            ev.embed_queries(suite, tmp_path / "cache", dimension=3)
+    assert client.return_value.models.embed_content.call_count == 3
+    urlopen.assert_not_called()
+
+
 def test_cost_cap_before_provider(tmp_path):
     suite = suite_file(tmp_path)
     with patch.object(ev, "GeminiEmbeddingFunction") as provider:
