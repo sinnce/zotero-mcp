@@ -296,17 +296,20 @@ def _supervise(argv, payload, *, measure, cap=_MEMORY_CAP, timeout=_WALL_TIMEOUT
         except (OSError, ValueError):
             pass
 
+    feeder = threading.Thread(target=feed, daemon=True)
+    drainer = threading.Thread(target=drain, daemon=True)
+
     def check():
         try:
             footprint = measure(process.pid)
-        except Exception:
-            # An exiting child can lose its address space before it becomes reapable. Allow one
-            # interval for that exit; a child that stays alive unmeasured is killed as unbounded.
-            try:
-                process.wait(interval)
-            except subprocess.TimeoutExpired:
+        except ProcessLookupError:
+            # Only a child that no longer exists may go unmeasured, and then its output must end at once.
+            drainer.join(interval)
+            if drainer.is_alive():
                 raise ArticleIdentityError(_UNAVAILABLE) from None
             return
+        except Exception:
+            raise ArticleIdentityError(_UNAVAILABLE) from None
         if not isinstance(footprint, int) or footprint < 0:
             raise ArticleIdentityError(_UNAVAILABLE)
         if footprint > cap:
@@ -323,30 +326,30 @@ def _supervise(argv, payload, *, measure, cap=_MEMORY_CAP, timeout=_WALL_TIMEOUT
             raise ArticleIdentityError(_INVALID)
         deadline = time.monotonic() + timeout
         # Pipe I/O runs on helper threads so this thread alone measures, kills and reaps the child.
-        threads = [threading.Thread(target=feed, daemon=True), threading.Thread(target=drain, daemon=True)]
-        for thread in threads:
-            thread.start()
-        while process.poll() is None:
+        # Completion is end of output from every process holding the pipe, not the leader's exit.
+        feeder.start()
+        drainer.start()
+        while drainer.is_alive():
             if time.monotonic() >= deadline:
                 raise ArticleIdentityError(_INVALID)
             check()
-            time.sleep(interval)
-        for thread in threads:
-            thread.join(max(deadline - time.monotonic(), interval))
-        if any(thread.is_alive() for thread in threads) or not output:
+            drainer.join(interval)
+        if not output:
             raise ArticleIdentityError(_INVALID)
     finally:
-        if process.returncode is None:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            process.wait()
-        for stream in (process.stdin, process.stdout):
-            try:
-                stream.close()
-            except (OSError, ValueError):
-                pass
+        # The leader is not reaped before this kill, so its pid still names this worker's process group.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        process.wait()
+        # A helper still blocked on a pipe holds its buffer lock; closing that stream could block here.
+        for helper, stream in ((feeder, process.stdin), (drainer, process.stdout)):
+            if not helper.is_alive():
+                try:
+                    stream.close()
+                except (OSError, ValueError):
+                    pass
     if process.returncode != 0:
         raise ArticleIdentityError(_INVALID)
     return output[0]
