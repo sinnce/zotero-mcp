@@ -12,11 +12,15 @@ async def resolve_paper_access(identifier: str, ctx: Context) -> str:
     """
     from zotero_mcp.acquisition.resolver import resolve_access
     from zotero_mcp.acquisition.config import load_acquisition_config
+    from zotero_mcp.acquisition.url_redaction import redact_url
 
     config = load_acquisition_config()
     result = await resolve_access(identifier, config)
 
-    lines = [f"Identifier: {result.identifier_type}:{result.identifier_value}"]
+    shown_identifier = (
+        redact_url(result.identifier_value) if result.identifier_type == "url" else result.identifier_value
+    )
+    lines = [f"Identifier: {result.identifier_type}:{shown_identifier}"]
 
     if result.metadata.get("error"):
         return f"Error: {result.metadata['error']}"
@@ -28,7 +32,8 @@ async def resolve_paper_access(identifier: str, ctx: Context) -> str:
 
     best = result.best_location
     if best:
-        lines.append(f"Best URL: {best.url}")
+        # Signed or credentialed URLs are shown without userinfo, fragment or query values.
+        lines.append(f"Best URL: {redact_url(best.url)}")
         lines.append(f"Access method: {best.access_method}")
         if best.license:
             lines.append(f"License: {best.license}")

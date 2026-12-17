@@ -89,11 +89,12 @@ async def fetch_with_retry(
                     redirect_chain=redirect_chain,
                 )
 
-        except httpx.TimeoutException as e:
-            last_error = f"Timeout: {e}"
+        except httpx.TimeoutException:
+            # Exception text can carry the full (signed) URL; report the class only.
+            last_error = "Timeout"
             logger.debug("Request timed out (attempt %d/%d): %s", attempt + 1, max_retries, url)
         except Exception as e:
-            last_error = str(e)
+            last_error = type(e).__name__
             logger.debug("Request failed (attempt %d/%d): %s — %s", attempt + 1, max_retries, url, e)
 
     return HttpResult(
