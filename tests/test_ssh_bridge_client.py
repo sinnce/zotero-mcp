@@ -503,3 +503,27 @@ def test_unknown_transfer_mode_is_refused(monkeypatch, mode):
     monkeypatch.setenv("ZOTERO_BRIDGE_TRANSFER_MODE", mode)
     with pytest.raises(BridgeOwnershipError):
         VerifiedBridgeAcquisition.from_environment(AsyncBridgeClient())
+
+
+def test_a_fetch_longer_than_the_local_step_deadline_still_completes(owner, monkeypatch):
+    """The object publish has the fetch deadline; the checks after it get a fresh local one."""
+    from types import SimpleNamespace
+
+    from zotero_mcp.acquisition import bridge_ownership, remote_ownership
+
+    offset = [0.0]
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + offset[0], sleep=time.sleep)
+    monkeypatch.setattr(bridge_ownership, "time", clock)
+    monkeypatch.setattr(remote_ownership, "time", clock)
+    transport = Transport()
+    transport.downloads.append(complete)
+
+    def slow_fetch(row, write):
+        write(PDF)
+        offset[0] += 40  # a 40 s transfer: inside the fetch deadline, past a 30 s step deadline
+        return {}
+
+    bridge, store = bridge_for(owner, transport, fetch=slow_fetch)
+    receipt = store.adopt(bridge.download_sync(request()))
+    assert Path(receipt.object_path).read_bytes() == PDF
+    assert len(os.listdir(owner / "receipts")) == 1 and os.listdir(owner / "partial") == []

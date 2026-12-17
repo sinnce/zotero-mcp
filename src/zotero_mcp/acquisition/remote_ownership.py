@@ -321,6 +321,8 @@ class RemoteOwnershipStore:
                     lambda fd: self._stream(row, fd, fetch_deadline),
                     fetch_deadline,
                 )
+            # The fetch may take up to its own deadline; the local checks get a fresh one.
+            deadline = time.monotonic() + 30
             _pdf(folders["objects"], pdf, digest, size, deadline)
             os.fsync(folders["objects"])
             if receipt is None:
