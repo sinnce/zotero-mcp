@@ -383,3 +383,23 @@ async def test_malformed_citation_enrollment_precedes_dispatch(case):
     path.write_text(json.dumps(spec))
     assert (await run())["error_code"] == "INVALID_REQUEST"
     assert remote["downloads"] == 0
+
+
+@pytest.mark.asyncio
+async def test_an_ezproxy_v1_profile_is_refused_in_ssh_mode_before_any_ssh(case, monkeypatch, tmp_path):
+    """Review delta4 P1: only the publisher_direct (v2) route reaches the Mac over SSH; v1 stays local."""
+    from zotero_mcp.acquisition import ssh_bridge_client
+
+    run, remote, _ = case
+    started = []
+    monkeypatch.setattr(ssh_bridge_client.SshTransport, "from_environment", classmethod(lambda cls: started.append(1)))
+    monkeypatch.setenv("ZOTERO_BRIDGE_TRANSFER_MODE", "ssh")
+    monkeypatch.setenv("ZOTERO_VERIFIED_INSTITUTIONAL_DIRECT_HOSTS", "")
+    result = await run()
+    assert result == {"status": "failed", "error_code": "SSH_ROUTE_PUBLISHER_DIRECT_ONLY"}
+    assert started == [] and remote["downloads"] == 0
+    # The same v1 job still works over the local HTTP bridge in local mode.
+    monkeypatch.setenv("ZOTERO_BRIDGE_TRANSFER_MODE", "local")
+    local = await run()
+    assert local["status"] == "complete", local
+    assert remote["downloads"] == 1

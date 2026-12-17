@@ -535,14 +535,18 @@ async def acquire_verified_institutional(identifier, session_name, job_id, inges
     """
     try:
         spec, url, hosts = _load_scope(identifier, session_name, job_id, config)
-        _require(transfer_mode() == "ssh" or bridge.configured, "BRIDGE_NOT_CONFIGURED")
+        mode = transfer_mode()
+        # SSH serves only the publisher_direct (v2) route, whose two-party host gate
+        # bounds what the Mac browser may open; an EZproxy (v1) profile stays local.
+        _require(mode != "ssh" or spec["version"] == 2, "SSH_ROUTE_PUBLISHER_DIRECT_ONLY")
+        _require(mode == "ssh" or bridge.configured, "BRIDGE_NOT_CONFIGURED")
         try:
             clients = zotero() if zotero is not None else None
         except Exception:
             clients = None
         # No readable target library: refuse before any SSH or publisher traffic.
         _require(clients is not None, "ZOTERO_WRITE_UNAVAILABLE" if ingest else "ZOTERO_LIBRARY_UNAVAILABLE")
-        owner = VerifiedBridgeAcquisition.from_environment(bridge, allow_ssh=True)
+        owner = VerifiedBridgeAcquisition.from_environment(bridge, allow_ssh=spec["version"] == 2)
         _require(owner.store.policy_sha256 == spec["transfer_policy_sha256"], "INSTITUTIONAL_ROUTE_UNVERIFIED")
         with ExitStack() as held:
             from .ingest import LockBusy, exclusive_lock
