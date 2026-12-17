@@ -17,6 +17,14 @@ from .bridge_ownership import BridgeOwnershipError, BridgeOwnershipStore, OwnedR
 from .bridge_requests import acquisition_binding, load_or_create_request
 
 
+def transfer_mode() -> str:
+    """``local`` (same-host producer, HTTP bridge) or ``ssh`` (Mac producer over SSH)."""
+    mode = os.environ.get("ZOTERO_BRIDGE_TRANSFER_MODE", "local") or "local"
+    if mode not in ("local", "ssh"):
+        raise BridgeOwnershipError("INVALID_REQUEST")
+    return mode
+
+
 class VerifiedBridgeAcquisition:
     def __init__(self, bridge: AsyncBridgeClient, store: BridgeOwnershipStore):
         self.bridge = bridge
@@ -25,6 +33,27 @@ class VerifiedBridgeAcquisition:
     @classmethod
     def from_environment(cls, bridge: AsyncBridgeClient) -> VerifiedBridgeAcquisition:
         # Invoked only for an explicitly requested durable bridge job.
+        mode = transfer_mode()
+        if mode == "ssh":
+            # The producer runs on another host: no local producer root, and the
+            # bridge is the SSH transport, never the local HTTP client.
+            from .remote_ownership import RemoteOwnershipStore
+            from .ssh_bridge_client import SshBridge, SshTransport
+
+            keys = ("OWNER_ROOT", "PROFILE_ID", "OWNER_STORE_ID", "POLICY_SHA256")
+            values = [os.environ.get("ZOTERO_BRIDGE_TRANSFER_" + key, "") for key in keys]
+            if not all(values) or not re.fullmatch(r"[0-9a-f]{64}", values[3]):
+                raise BridgeOwnershipError("INVALID_REQUEST")
+            transport = SshTransport.from_environment()
+            store = RemoteOwnershipStore(
+                Path(values[0]),
+                values[1],
+                values[2],
+                policy_sha256=values[3],
+                fetch=transport.fetch,
+                fetch_deadline=transport.config.fetch_deadline + 5,
+            )
+            return cls(SshBridge(transport, store), store)  # type: ignore[arg-type]
         keys = ("PRODUCER_ROOT", "OWNER_ROOT", "PROFILE_ID", "OWNER_STORE_ID", "POLICY_SHA256")
         values = [os.environ.get("ZOTERO_BRIDGE_TRANSFER_" + key, "") for key in keys]
         if not all(values) or not re.fullmatch(r"[0-9a-f]{64}", values[4]):
