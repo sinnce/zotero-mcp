@@ -17,6 +17,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from . import bridge_policy
@@ -458,13 +459,15 @@ async def _cleanup_after_expiry(bridge, store, job, receipt, expires_at):
         await to_thread(_event, store, job, "cleanup", record)
 
 
-async def _identity_failed(bridge, store, job, verdict):
+async def _identity_failed(bridge, store, job, verdict, result):
     """Design 4: the owned PDF failed identity. Quarantine it, never ingest it, and still
     acknowledge durable ownership to the Mac so its stage does not wait for an ACK.
 
     The verdict is already persisted. Each step is idempotent, so a replay finishes
     whatever a killed call left (quarantine, then the ACK if it is still pending) and
-    returns the same failure. The local v1 bridge keeps its stage unacknowledged.
+    returns the same failure. Once the ACK is recorded, a replay at or after
+    ``expires_at`` also cleans the named stage on the Mac, as a completed job does.
+    The local v1 bridge keeps its stage unacknowledged.
     """
     out = {"status": "failed", "error_code": verdict["error_code"]}
     if not getattr(bridge, "recovers_dispatch", False):
@@ -475,12 +478,18 @@ async def _identity_failed(bridge, store, job, verdict):
     prior = await to_thread(_event, store, job, "ack")
     if prior is not None:
         _require(prior == binding, "STORAGE_FAILURE")
-        return out
-    ack = await bridge.ack(rid, tid, "accepted")
-    if ack.status == "acknowledged" and ack.request_id == rid and ack.transfer_id == tid and ack.outcome == "accepted":
-        await to_thread(_event, store, job, "ack", binding)
     else:
-        out["ack_pending"] = True  # The verdict stands; a replay retries only the ACK.
+        ack = await bridge.ack(rid, tid, "accepted")
+        if not (
+            ack.status == "acknowledged"
+            and ack.request_id == rid
+            and ack.transfer_id == tid
+            and ack.outcome == "accepted"
+        ):
+            out["ack_pending"] = True  # The verdict stands; a replay retries only the ACK.
+            return out
+        await to_thread(_event, store, job, "ack", binding)
+    await _cleanup_after_expiry(bridge, store, job, SimpleNamespace(request_id=rid, transfer_id=tid), result.expires_at)
     return out
 
 
@@ -683,7 +692,7 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
             verdict["request_id"] == result.request_id and verdict["transfer_id"] == result.transfer_id,
             "STORAGE_FAILURE",
         )
-        return await _identity_failed(bridge, store, job_id, verdict)
+        return await _identity_failed(bridge, store, job_id, verdict, result)
     proof = {
         "scope_sha256": scope_hash,
         "job_id": job_id,

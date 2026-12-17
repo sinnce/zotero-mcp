@@ -1170,3 +1170,32 @@ async def test_an_unreported_large_non_pdf_attachment_still_allows_the_request(l
     data["items"]["CHILD001"] |= {"contentType": "application/zip", "filename": "CHILD001.zip"}
     lab.zot._save(data)
     assert (await lab.run())["status"] == "complete"
+
+
+# A123-FIX5 ------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_an_identity_failure_cleans_the_mac_stage_after_expiry_once_acknowledged(lab, monkeypatch):
+    """emu finding 3: the wrong article's stage must not stay on the Mac forever."""
+    lab.transport.body = pdf(doi="10.1109/5.99999")
+    lab.transport.ack_errors.append("BRIDGE_UNREACHABLE")
+    failed = {"status": "failed", "error_code": "ARTICLE_IDENTITY_MISMATCH"}
+    real = mode._utcnow
+    monkeypatch.setattr(mode, "_utcnow", lambda: real() + timedelta(hours=1))
+    assert await lab.run() == failed | {"ack_pending": True}
+    assert "cleanup" not in lab.transport.calls  # never before the ACK is recorded
+    lab.transport.cleanups.append({"state": "accepted", "removed": 1, "quarantined": 0, "expired": 0, "preserved": 0})
+    assert await lab.run() == failed  # the ACK is retried, then the expired stage is cleaned
+    assert lab.transport.calls == ["download", "fetch", "ack", "ack", "cleanup"]
+    assert await lab.run() == failed
+    assert lab.transport.calls == ["download", "fetch", "ack", "ack", "cleanup"]  # recorded once
+    assert lab.zot.summary(DOI)["writes"] == []
+
+
+@pytest.mark.asyncio
+async def test_an_identity_failure_before_expiry_sends_no_cleanup(lab):
+    lab.transport.body = pdf(doi="10.1109/5.99999")
+    for _ in range(2):
+        assert (await lab.run())["error_code"] == "ARTICLE_IDENTITY_MISMATCH"
+    assert lab.transport.calls == ["download", "fetch", "ack"]
