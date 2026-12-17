@@ -613,3 +613,96 @@ def ingest_paper(
         if result.attachment_error and not expected_key:
             result.attachment_error.recoverable = False
     return result
+
+
+# Verified institutional ingest -------------------------------------------------
+#
+# Linux is the only Zotero writer for an institutional transfer. These helpers
+# keep one parent per DOI with one PDF, and a provenance note whose key is
+# derived from (parent, sha256), so a later job can tell that the stored PDF is
+# the verified one without asking any publisher.
+
+
+def provenance_note_key(parent: str, sha256: str) -> str:
+    return _key("ingest-provenance", parent, sha256)
+
+
+def _pdf_children(zot, parent):
+    children = [
+        data
+        for data in _records(zot, zot.children, parent)
+        if data.get("parentItem") == parent and data.get("itemType") in ("attachment", "note")
+    ]
+    pdfs = [data for data in children if data.get("itemType") == "attachment" and _pdf_typed(data)]
+    notes = {data["key"]: data for data in children if data.get("itemType") == "note"}
+    return pdfs, notes
+
+
+def verified_pdf_preflight(zot, doi: str) -> dict | None:
+    """The stored PDF for ``doi``, read back, or ``None`` when the library has none.
+
+    Any readable PDF under the DOI's parent ends an institutional request
+    before dispatch: the one-PDF-per-parent rule would refuse a second one.
+    ``provenance_note_key`` is set when the stored bytes are the ones a
+    verified transfer recorded.
+    """
+    doi_identity = doi.strip().casefold()
+    parent = _duplicate(zot, doi_identity, None)
+    if parent is None:
+        return None
+    pdfs, notes = _pdf_children(zot, parent)
+    if not pdfs:
+        return None
+    if len(pdfs) != 1 or pdfs[0].get("linkMode") not in _IMPORTED:
+        raise ValueError("The parent has no single stored PDF")
+    body = _stored_bytes(zot, pdfs[0]["key"])
+    if body is None or not body.startswith(b"%PDF-"):
+        return None
+    digest = hashlib.sha256(body).hexdigest()
+    note = provenance_note_key(parent, digest)
+    return {
+        "item_key": parent,
+        "attachment_key": pdfs[0]["key"],
+        "sha256": digest,
+        "size_bytes": len(body),
+        "provenance_note_key": note if note in notes else None,
+    }
+
+
+def _note_html(lines: list[str]) -> str:
+    from html import escape
+
+    return "<p>" + "<br/>".join(escape(line) for line in lines) + "</p>"
+
+
+def ensure_provenance_note(zot, parent: str, sha256: str, lines: list[str]) -> str:
+    """Create, or find, the one provenance note for (parent, sha256)."""
+    key = provenance_note_key(parent, sha256)
+    marker = f"sha256: {sha256}"
+    if marker not in lines:
+        raise ValueError("Provenance note must name its digest")
+    html = _note_html(lines)
+
+    def matches(data):
+        return (
+            data.get("itemType") == "note"
+            and data.get("parentItem") == parent
+            and _note_html([marker]).removeprefix("<p>").removesuffix("</p>") in data.get("note", "")
+        )
+
+    _, notes = _pdf_children(zot, parent)
+    if key in notes:
+        if not matches(notes[key]):
+            raise ValueError("Provenance note key is taken by another note")
+        return key
+    return _create(zot, {"itemType": "note", "parentItem": parent, "note": html}, key, matches)
+
+
+def single_pdf_readback(zot, parent: str, attachment_key: str, sha256: str, size: int) -> None:
+    """After a write: exactly one PDF under ``parent``, holding exactly these bytes."""
+    pdfs, _ = _pdf_children(zot, parent)
+    if len(pdfs) != 1 or pdfs[0]["key"] != attachment_key:
+        raise ValueError("Parent does not hold exactly the one verified PDF")
+    body = _stored_bytes(zot, attachment_key)
+    if body is None or len(body) != size or hashlib.sha256(body).hexdigest() != sha256:
+        raise ValueError("Stored PDF differs from the verified transfer")
