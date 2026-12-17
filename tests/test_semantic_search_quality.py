@@ -135,6 +135,9 @@ class TestGeminiQueryEmbedding:
         ef.model_name = "gemini-embedding-001"
         ef.client = mock_client
         ef.types = mock_types
+        ef.openrouter_api_key = None
+        ef._use_fallback = False
+        ef._last_native_response = None
 
         result = ef.embed_query("test query")
 
@@ -163,6 +166,9 @@ class TestGeminiQueryEmbedding:
         ef.model_name = "gemini-embedding-001"
         ef.client = mock_client
         ef.types = mock_types
+        ef.openrouter_api_key = None
+        ef._use_fallback = False
+        ef._last_native_response = None
 
         ef(["some document"])
 
@@ -170,6 +176,53 @@ class TestGeminiQueryEmbedding:
             task_type="retrieval_document",
             title="Zotero library document",
         )
+
+
+    def test_gemini_quota_error_switches_to_openrouter_for_the_run(self):
+        """A native quota error with OPENROUTER_API_KEY set falls back and stays on the fallback."""
+        from zotero_mcp.chroma_client import GeminiEmbeddingFunction
+
+        mock_client = MagicMock()
+        mock_client.models.embed_content.side_effect = RuntimeError("429 RESOURCE_EXHAUSTED")
+
+        ef = GeminiEmbeddingFunction.__new__(GeminiEmbeddingFunction)
+        ef.model_name = "gemini-embedding-001"
+        ef.client = mock_client
+        ef.types = MagicMock()
+        ef.openrouter_api_key = "synthetic-test-key"
+        ef._use_fallback = False
+        ef._last_native_response = None
+        ef._openrouter_embed = MagicMock(side_effect=lambda texts: [[0.7, 0.8] for _ in texts])
+
+        # Chroma's EmbeddingFunction wrapper may return float32 numpy rows.
+        rows = ef(["doc one", "doc two"])
+        assert [[round(float(x), 6) for x in row] for row in rows] == [[0.7, 0.8], [0.7, 0.8]]
+        assert [round(float(x), 6) for x in ef.embed_query("query")] == [0.7, 0.8]
+
+        mock_client.models.embed_content.assert_called_once()
+        assert ef._openrouter_embed.call_count == 2
+        # Usage metadata is native-only; the fallback route leaves it unset.
+        assert ef.last_query_usage is None
+        assert ef.last_query_statistics is None
+
+    def test_gemini_non_quota_error_does_not_fall_back(self):
+        from zotero_mcp.chroma_client import GeminiEmbeddingFunction
+
+        mock_client = MagicMock()
+        mock_client.models.embed_content.side_effect = RuntimeError("400 INVALID_ARGUMENT")
+
+        ef = GeminiEmbeddingFunction.__new__(GeminiEmbeddingFunction)
+        ef.model_name = "gemini-embedding-001"
+        ef.client = mock_client
+        ef.types = MagicMock()
+        ef.openrouter_api_key = "synthetic-test-key"
+        ef._use_fallback = False
+        ef._last_native_response = None
+        ef._openrouter_embed = MagicMock()
+
+        with pytest.raises(RuntimeError):
+            ef(["doc"])
+        ef._openrouter_embed.assert_not_called()
 
 
 class TestSearchUsesEmbedQuery:
