@@ -1,0 +1,341 @@
+"""Profile v2 (publisher_direct) scope gate, final-URL rule, provenance, and verified ingest.
+
+The SSH transport is an in-process stand-in; the library is the file-backed fake Zotero.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from zotero_mcp.acquisition import ingest as ingest_module
+from zotero_mcp.acquisition import ssh_bridge_client
+from zotero_mcp.acquisition import verified_institutional as mode
+from zotero_mcp.acquisition.async_bridge_client import AsyncBridgeClient
+from zotero_mcp.acquisition.config import AcquisitionConfig, InstitutionalConfig
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "e2e_ssh"))
+from fake_zotero import FakeZotero  # noqa: E402
+
+pymupdf = pytest.importorskip("pymupdf")
+
+DOI = "10.1109/5.58356"
+TITLE = "Backpropagation through time: what it does and how to do it"
+CITATION = {"journal": "Proceedings of the IEEE", "year": 1990, "volume": 78, "issue": 10}
+LANDING = "https://ieeexplore.ieee.org/document/58356"
+FINAL = "https://ieeexplore.ieee.org/stampPDF/getPDF.jsp"
+POLICY = "ef" * 32
+
+
+def pdf(doi=DOI):
+    with pymupdf.open() as doc:
+        doc.new_page().insert_text((72, 72), TITLE)
+        doc.set_metadata({"title": TITLE, "subject": "Proceedings of the IEEE;1990;78;10;" + doi})
+        return doc.tobytes(no_new_id=True)
+
+
+class Transport:
+    """In-process Mac program: one staged transfer, framed fetch, proof-checked ACK."""
+
+    def __init__(self, body):
+        self.body = body
+        self.final_url = FINAL
+        self.calls = []
+        self.config = SimpleNamespace(fetch_deadline=30)
+        self.transfer = str(uuid.uuid4())
+        self.expires = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat(timespec="milliseconds")
+        self.expires = self.expires.replace("+00:00", "Z")
+
+    def download(self, payload):
+        self.calls.append("download")
+        assert payload["candidate_url"] == LANDING and payload["allowed_domains"] == ["ieeexplore.ieee.org"]
+        assert payload["timeout_ms"] == 60000
+        return {
+            "contract_version": "2.0.0",
+            "request_id": payload["request_id"],
+            "status": "complete",
+            "auth_state": "ready",
+            "transfer_id": self.transfer,
+            "file_path": f"/Users/owner/.local/share/pkb/bridge/producer/stage/{self.transfer}.pdf",
+            "sha256": hashlib.sha256(self.body).hexdigest(),
+            "size_bytes": len(self.body),
+            "content_type": "application/pdf",
+            "final_url": self.final_url,
+            "expires_at": self.expires,
+            "ack_required": True,
+            "error_code": None,
+        }
+
+    def lookup(self, payload):
+        raise AssertionError("no lookup expected")
+
+    def fetch(self, row, write, deadline_s=None):
+        self.calls.append("fetch")
+        write(self.body)
+        return {}
+
+    def ack(self, request_id, transfer_id, intent, receipt):
+        self.calls.append("ack")
+        self.proof = (intent, receipt)
+        return {"already_acknowledged": False}
+
+    def cleanup(self, request_id, transfer_id):
+        self.calls.append("cleanup")
+        return {"state": "accepted"}
+
+
+@pytest.fixture
+def lab(tmp_path, monkeypatch):
+    owner = tmp_path / "owner"
+    owner.mkdir(mode=0o700)
+    job = str(uuid.uuid4())
+    spec = {
+        "version": 2,
+        "route": "publisher_direct",
+        "doi": DOI,
+        "title": TITLE,
+        "job_id": job,
+        "session_name": "institution",
+        "rights_reference": "owner-ieee-subscription",
+        "expires_at": (datetime.now(timezone.utc) + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "transfer_policy_sha256": POLICY,
+        "entitlement_basis": "publisher_displayed_institution",
+        "landing_url": LANDING,
+        "expected_final_url": FINAL,
+        "allowed_hosts": ["ieeexplore.ieee.org"],
+        "subject_citation": CITATION,
+    }
+    profile = tmp_path / "scope.json"
+    transport = Transport(pdf())
+    monkeypatch.setattr(ssh_bridge_client.SshTransport, "from_environment", classmethod(lambda cls: transport))
+    for key, value in {
+        "ZOTERO_BRIDGE_TRANSFER_MODE": "ssh",
+        "ZOTERO_BRIDGE_TRANSFER_OWNER_ROOT": str(owner),
+        "ZOTERO_BRIDGE_TRANSFER_PROFILE_ID": "pkb-mac",
+        "ZOTERO_BRIDGE_TRANSFER_OWNER_STORE_ID": "linux-owner",
+        "ZOTERO_BRIDGE_TRANSFER_POLICY_SHA256": POLICY,
+        "ZOTERO_VERIFIED_INSTITUTIONAL_PROFILE": str(profile),
+        "ZOTERO_VERIFIED_INSTITUTIONAL_DIRECT_HOSTS": "ieeexplore.ieee.org, www.nature.com",
+        "ZOTERO_MCP_LOCK_DIR": str(tmp_path / "locks"),
+    }.items():
+        monkeypatch.setenv(key, value)
+    for key in ("ZOTERO_BRIDGE_TOKEN", "BRIDGE_AUTH_TOKEN", "BRIDGE_TOKEN", "BRIDGE_SERVER_URL"):
+        monkeypatch.delenv(key, raising=False)
+    zot = FakeZotero(tmp_path / "zotero.json")
+    state = SimpleNamespace(spec=spec, transport=transport, zot=zot, owner=owner, enabled=True)
+
+    def write(**change):
+        data = {k: v for k, v in (spec | change).items() if v is not REMOVE}
+        profile.write_text(json.dumps(data))
+        profile.chmod(0o600)
+
+    async def run(ingest=True, zotero=None, **change):
+        write(**change)
+        config = AcquisitionConfig(auto_ingest=True, institutional_access=InstitutionalConfig(enabled=state.enabled))
+        return await mode.acquire_verified_institutional(
+            DOI,
+            "institution",
+            job,
+            ingest,
+            config,
+            AsyncBridgeClient(),
+            zotero=zotero or (lambda: (zot, zot)),
+        )
+
+    state.run = run
+    return state
+
+
+REMOVE = object()
+
+
+@pytest.mark.asyncio
+async def test_direct_route_acquires_verifies_acks_and_stores_once(lab):
+    result = await lab.run()
+    assert result["status"] == "complete", result
+    proof = result["provenance"]
+    assert proof["route"] == "publisher_direct" and proof["access_source"] == "institutional"
+    assert proof["entitlement_basis"] == "publisher_displayed_institution"
+    assert proof["entitlement_evidence"] == "enrolled_assertion"
+    assert proof["allowed_hosts"] == ["ieeexplore.ieee.org"] and proof["final_url_host"] == "ieeexplore.ieee.org"
+    assert proof["final_url_sha256"] == hashlib.sha256(FINAL.encode()).hexdigest()
+    assert proof["enrollment_sha256"] == proof["scope_sha256"] and proof["session_name"] == "institution"
+    assert proof["article"]["doi_source"] == "pdf.info.subject.citation"
+    assert LANDING not in json.dumps(result) and FINAL not in json.dumps(result)
+    assert lab.transport.calls == ["download", "fetch", "ack"]
+    stored = lab.zot.summary(DOI)
+    assert (stored["parents"], stored["pdfs"], stored["notes"]) == (1, 1, 1)
+    assert stored["filenames"] == ["10.1109_5.58356.pdf"]
+    # Replay: no transport, no Zotero write.
+    writes = len(stored["writes"])
+    assert await lab.run() == result and lab.transport.calls == ["download", "fetch", "ack"]
+    assert len(lab.zot.summary(DOI)["writes"]) == writes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change,code",
+    [
+        ({"route": "ezproxy"}, "INVALID_REQUEST"),
+        ({"entitlement_basis": "assumed"}, "INVALID_REQUEST"),
+        ({"allowed_hosts": ["IEEEXPLORE.IEEE.ORG"]}, "INVALID_REQUEST"),
+        ({"allowed_hosts": []}, "INVALID_REQUEST"),
+        ({"allowed_hosts": "ieeexplore.ieee.org"}, "INVALID_REQUEST"),
+        ({"allowed_hosts": ["ieeexplore.ieee.org"] * 2}, "INVALID_REQUEST"),
+        ({"allowed_hosts": [f"h{i}.example.org" for i in range(5)]}, "INVALID_REQUEST"),
+        ({"landing_url": REMOVE}, "INVALID_REQUEST"),
+        ({"proxy_suffix": "campus.example"}, "INVALID_REQUEST"),
+        ({"version": 3}, "INVALID_REQUEST"),
+        ({"expires_at": "2000-01-01T00:00:00Z"}, "INSTITUTIONAL_SCOPE_EXPIRED"),
+        ({"landing_url": "http://ieeexplore.ieee.org/document/58356"}, "INSTITUTIONAL_ROUTE_UNVERIFIED"),
+        ({"landing_url": LANDING + "?from=search"}, "INSTITUTIONAL_ROUTE_UNVERIFIED"),
+        ({"landing_url": LANDING + "#top"}, "INSTITUTIONAL_ROUTE_UNVERIFIED"),
+        ({"landing_url": "https://user@ieeexplore.ieee.org/document/58356"}, "INSTITUTIONAL_ROUTE_UNVERIFIED"),
+        ({"landing_url": "https://elsewhere.example/document/58356"}, "INSTITUTIONAL_ROUTE_UNVERIFIED"),
+        ({"expected_final_url": FINAL + "?tp=&arnumber=58356"}, "INSTITUTIONAL_ROUTE_UNVERIFIED"),
+        (
+            {"expected_final_url": "https://ieeexplore.ieee.org:443/stampPDF/getPDF.jsp"},
+            "INSTITUTIONAL_ROUTE_UNVERIFIED",
+        ),
+        ({"expected_final_url": "https://www.nature.com/a.pdf"}, "INSTITUTIONAL_ROUTE_UNVERIFIED"),
+        # A host the profile names but the operator list does not.
+        ({"allowed_hosts": ["ieeexplore.ieee.org", "ieee.org"]}, "INSTITUTIONAL_ROUTE_UNVERIFIED"),
+    ],
+)
+async def test_profile_field_failures_stop_before_any_transport(lab, change, code):
+    result = await lab.run(**change)
+    assert result == {"status": "failed", "error_code": code}
+    assert lab.transport.calls == [] and lab.zot.summary(DOI)["writes"] == []
+
+
+@pytest.mark.asyncio
+async def test_enrollment_longer_than_seven_days_is_refused(lab):
+    later = (datetime.now(timezone.utc) + timedelta(days=8)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert (await lab.run(expires_at=later))["error_code"] == "INVALID_REQUEST"
+    assert lab.transport.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operator", [None, "", "www.nature.com", "IEEEXPLORE.IEEE.ORG"])
+async def test_both_parties_must_list_the_host(lab, monkeypatch, operator):
+    if operator is None:
+        monkeypatch.delenv("ZOTERO_VERIFIED_INSTITUTIONAL_DIRECT_HOSTS")
+    else:
+        monkeypatch.setenv("ZOTERO_VERIFIED_INSTITUTIONAL_DIRECT_HOSTS", operator)
+    assert (await lab.run())["error_code"] == "INSTITUTIONAL_ROUTE_UNVERIFIED"
+    assert lab.transport.calls == []
+
+
+@pytest.mark.asyncio
+async def test_institutional_access_disabled_refuses_direct_route(lab):
+    lab.enabled = False
+    assert (await lab.run())["error_code"] == "INSTITUTIONAL_ROUTE_UNVERIFIED"
+    assert lab.transport.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "final_url",
+    [
+        "https://ieeexplore.ieee.org/document/58356",  # landing page, not the expected PDF endpoint
+        FINAL + "?tp=&arnumber=58356",  # an unstripped final URL never matches
+        "https://ieee.org/stampPDF/getPDF.jsp",  # redirect to another (allowed) host
+    ],
+)
+async def test_final_url_must_equal_the_enrolled_stripped_url(lab, final_url):
+    lab.transport.final_url = final_url
+    first = await lab.run(allowed_hosts=["ieeexplore.ieee.org"])
+    if final_url.startswith("https://ieee.org/"):
+        # Outside allowed_domains: the reply is not a valid envelope; it is never recorded or acknowledged.
+        assert first["error_code"] == "BRIDGE_RESPONSE_INVALID"
+    else:
+        assert first == {"status": "failed", "error_code": "INSTITUTIONAL_ROUTE_UNVERIFIED"}
+        assert await lab.run() == first
+        assert lab.transport.calls == ["download"]
+    assert "ack" not in lab.transport.calls and lab.zot.summary(DOI)["writes"] == []
+
+
+@pytest.mark.asyncio
+async def test_wrong_article_is_refused_unacknowledged_and_never_written(lab):
+    lab.transport.body = pdf(doi="10.1109/5.99999")
+    result = await lab.run()
+    assert result["status"] == "failed" and result["error_code"].startswith("ARTICLE_IDENTITY")
+    assert lab.transport.calls == ["download", "fetch"]
+    assert lab.zot.summary(DOI)["writes"] == []
+
+
+# Zotero preflight, lock and helpers ------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_existing_pdf_ends_the_request_before_any_dispatch(lab, tmp_path):
+    other = tmp_path / "other.pdf"
+    other.write_bytes(pdf())
+    from zotero_mcp.acquisition.ingest import ingest_paper
+
+    stored = ingest_paper(lab.zot, lab.zot, title=TITLE, doi=DOI, file_path=other, artifact_type="pdf")
+    assert stored.attachment_status == "stored"
+    result = await lab.run()
+    assert result["status"] == "duplicate"
+    assert result["zotero_preflight"]["item_key"] == stored.item_key
+    assert result["zotero_preflight"]["provenance_note_key"] is None  # stored by another path
+    assert lab.transport.calls == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_job_for_the_same_doi_is_busy_before_dispatch(lab):
+    held = ingest_module.exclusive_lock(
+        ["verified-institutional-doi", lab.zot.endpoint, lab.zot.library_type, lab.zot.library_id, DOI]
+    )
+    with held:
+        assert (await lab.run()) == {"status": "failed", "error_code": "ZOTERO_LIBRARY_BUSY"}
+    assert lab.transport.calls == []
+    assert (await lab.run())["status"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_unavailable_zotero_writer_stops_before_dispatch(lab):
+    def broken():
+        raise RuntimeError("no key")
+
+    assert (await lab.run(zotero=broken)) == {"status": "failed", "error_code": "ZOTERO_WRITE_UNAVAILABLE"}
+    assert lab.transport.calls == []
+
+
+def test_provenance_note_is_keyed_by_parent_and_digest(tmp_path):
+    zot = FakeZotero(tmp_path / "z.json")
+    zot.create_items([{"key": "PARENT01", "itemType": "journalArticle", "DOI": DOI, "title": TITLE}])
+    lines = ["[Verified Institutional Provenance]", "sha256: " + "a" * 64]
+    key = ingest_module.ensure_provenance_note(zot, "PARENT01", "a" * 64, lines)
+    assert key == ingest_module.provenance_note_key("PARENT01", "a" * 64)
+    assert ingest_module.ensure_provenance_note(zot, "PARENT01", "a" * 64, lines) == key
+    assert zot.summary(DOI)["notes"] == 1
+    other = ingest_module.ensure_provenance_note(zot, "PARENT01", "b" * 64, ["sha256: " + "b" * 64])
+    assert other != key and zot.summary(DOI)["notes"] == 2
+
+
+def test_single_pdf_readback_refuses_a_second_pdf(tmp_path):
+    zot = FakeZotero(tmp_path / "z.json")
+    zot.create_items([{"key": "PARENT01", "itemType": "journalArticle", "DOI": DOI, "title": TITLE}])
+    for key in ("PDFAAAAA", "PDFBBBBB"):
+        zot.create_items(
+            [
+                {
+                    "key": key,
+                    "itemType": "attachment",
+                    "parentItem": "PARENT01",
+                    "linkMode": "imported_file",
+                    "contentType": "application/pdf",
+                    "filename": key + ".pdf",
+                }
+            ]
+        )
+    with pytest.raises(ValueError):
+        ingest_module.single_pdf_readback(zot, "PARENT01", "PDFAAAAA", "0" * 64, 1)
