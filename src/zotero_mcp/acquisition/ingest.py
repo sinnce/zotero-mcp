@@ -9,6 +9,7 @@ import mimetypes
 import os
 import re
 import stat
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -30,10 +31,20 @@ def _key(*parts: str) -> str:
     return "".join(chars)
 
 
-def _records(zot, method, *args):
+class PreflightTimeout(ValueError):
+    """The inventory scan passed its aggregate deadline; nothing about the library is known."""
+
+
+def _in_time(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise PreflightTimeout("Zotero inventory scan exceeded its deadline")
+
+
+def _records(zot, method, *args, deadline=None):
     seen = set()
     first_version = None
     for start in range(0, _PAGE_SIZE * _MAX_PAGES, _PAGE_SIZE):
+        _in_time(deadline)  # Before every page request: bounds the scan, not one HTTP call.
         batch = method(*args, start=start, limit=_PAGE_SIZE)
         if not isinstance(batch, list) or len(batch) > _PAGE_SIZE:
             raise ValueError("Unexpected Zotero inventory response")
@@ -72,10 +83,10 @@ def _matches(data, doi, arxiv_id):
     )
 
 
-def _duplicate(zot, doi, arxiv_id):
+def _duplicate(zot, doi, arxiv_id, deadline=None):
     # Zotero quick search does not search the DOI field. Check top-level item
     # data; a search failure must never authorize a new write.
-    keys = [data["key"] for data in _records(zot, zot.top) if _matches(data, doi, arxiv_id)]
+    keys = [data["key"] for data in _records(zot, zot.top, deadline=deadline) if _matches(data, doi, arxiv_id)]
     if len(keys) > 1:
         raise ValueError("Multiple Zotero items match the paper identifier")
     return keys[0] if keys else None
@@ -630,8 +641,8 @@ def provenance_note_key(parent: str, sha256: str) -> str:
     return _key("ingest-provenance", parent, sha256)
 
 
-def _children(zot, parent):
-    rows = [data for data in _records(zot, zot.children, parent) if data.get("parentItem") == parent]
+def _children(zot, parent, deadline=None):
+    rows = [data for data in _records(zot, zot.children, parent, deadline=deadline) if data.get("parentItem") == parent]
     attachments = [data for data in rows if data.get("itemType") == "attachment"]
     notes = {data["key"]: data for data in rows if data.get("itemType") == "note"}
     return attachments, notes
@@ -650,7 +661,7 @@ class ExistingPdfUnverified(ValueError):
     """
 
 
-def _stored_pdfs(zot, attachments):
+def _stored_pdfs(zot, attachments, deadline=None):
     """Every child that is a PDF by its metadata or by its stored bytes, with those bytes.
 
     A linked PDF is outside Zotero storage and cannot be verified: it is refused.
@@ -662,13 +673,14 @@ def _stored_pdfs(zot, attachments):
             if declared:
                 raise ExistingPdfUnverified("The parent has a linked PDF")
             continue
+        _in_time(deadline)
         body = _stored_bytes(zot, data["key"])
         if declared or (body is not None and b"%PDF-" in body[:_VERIFIED_PDF_WINDOW]):
             found.append((data, body))
     return found
 
 
-def verified_pdf_preflight(zot, doi: str, verify) -> dict | None:
+def verified_pdf_preflight(zot, doi: str, verify, deadline: float | None = None) -> dict | None:
     """The verified stored PDF for ``doi``, or ``None`` when the library has no PDF for it.
 
     Any stored PDF under the DOI's parent ends an institutional request before
@@ -678,19 +690,23 @@ def verified_pdf_preflight(zot, doi: str, verify) -> dict | None:
     A PDF that cannot be verified (linked, missing file, more than one, or bytes
     the verifier refuses as ``ExistingPdfUnverified``) raises
     ``ExistingPdfUnverified``. ``provenance_note_key`` is set when the stored
-    bytes are the ones a verified transfer recorded.
+    bytes are the ones a verified transfer recorded. ``deadline`` (monotonic)
+    bounds the whole inventory scan with ``PreflightTimeout``; it is checked
+    before every page and file request and before ``verify``, which has its own
+    worker limits.
     """
-    parent = _duplicate(zot, doi.strip().casefold(), None)
+    parent = _duplicate(zot, doi.strip().casefold(), None, deadline)
     if parent is None:
         return None
-    attachments, notes = _children(zot, parent)
-    pdfs = _stored_pdfs(zot, attachments)
+    attachments, notes = _children(zot, parent, deadline)
+    pdfs = _stored_pdfs(zot, attachments, deadline)
     if not pdfs:
         return None
     (data, body), *rest = pdfs
     if rest or body is None:
         # More than one PDF, or a PDF entry without a stored file: not a duplicate, a conflict.
         raise ExistingPdfUnverified("The parent has no single stored PDF")
+    _in_time(deadline)
     article = verify(body)
     digest = hashlib.sha256(body).hexdigest()
     note = provenance_note_key(parent, digest)

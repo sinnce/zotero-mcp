@@ -433,6 +433,30 @@ async def test_a_failed_lookup_is_never_recorded_as_the_answer(lab):
 
 
 @pytest.mark.asyncio
+async def test_a_stored_pdf_over_the_institutional_limit_is_a_conflict_before_any_worker(lab, monkeypatch):
+    from zotero_mcp.acquisition.bridge_ownership import MAX_PDF
+
+    lab.zot.create_items([{"key": "PARENT01", "itemType": "journalArticle", "DOI": DOI, "title": TITLE}])
+    _stored_pdf(lab.zot, "CHILD001", b"%PDF-1.7\n" + b"0" * MAX_PDF + b"\n%%EOF\n")
+    workers = []
+    monkeypatch.setattr(mode, "verify_pdf", lambda body: workers.append("pdf"))
+    monkeypatch.setattr(mode, "verify_article", lambda *a, **k: workers.append("article"))
+    assert await lab.run() == {"status": "failed", "error_code": "EXISTING_PDF_UNVERIFIED"}
+    assert workers == [] and lab.transport.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_inventory_scan_has_an_aggregate_deadline(lab, monkeypatch):
+    lab.zot.create_items([{"key": "PARENT01", "itemType": "journalArticle", "DOI": DOI, "title": TITLE}])
+    monkeypatch.setattr(mode, "PREFLIGHT_DEADLINE_S", -1.0)  # already past: no page is requested
+    pages = []
+    real_top = lab.zot.top
+    monkeypatch.setattr(lab.zot, "top", lambda **kw: pages.append(kw) or real_top(**kw))
+    assert await lab.run() == {"status": "failed", "error_code": "DUPLICATE_CHECK_TIMEOUT"}
+    assert pages == [] and lab.transport.calls == []
+
+
+@pytest.mark.asyncio
 async def test_concurrent_job_for_the_same_doi_is_busy_before_dispatch(lab):
     held = ingest_module.exclusive_lock(
         ["verified-institutional-doi", lab.zot.endpoint, lab.zot.library_type, lab.zot.library_id, DOI]

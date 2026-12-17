@@ -279,6 +279,9 @@ def _stored_verifier(spec):
     from .ingest import ExistingPdfUnverified
 
     def verify(body):
+        if len(body) > MAX_PDF:
+            # The institutional limit, before any worker: deterministic, never a duplicate.
+            raise ExistingPdfUnverified("The stored PDF exceeds the institutional size limit")
         try:
             return _verify_bytes(body, spec)
         except (ArticleIdentityError, PdfValidationError) as exc:
@@ -289,12 +292,23 @@ def _stored_verifier(spec):
     return verify
 
 
+# Aggregate bound on the Zotero inventory scan held under the DOI lock (pages and
+# stored-file reads). One in-flight HTTP request and the verifier workers keep
+# their own limits on top of it.
+PREFLIGHT_DEADLINE_S = 120.0
+
+
 def _preflight(zot, spec):
     """A verified stored PDF for the DOI (a duplicate), ``None``, or a typed refusal."""
-    from .ingest import ExistingPdfUnverified, verified_pdf_preflight
+    import time
+
+    from .ingest import ExistingPdfUnverified, PreflightTimeout, verified_pdf_preflight
 
     try:
-        return verified_pdf_preflight(zot, spec["doi"], _stored_verifier(spec))
+        deadline = time.monotonic() + PREFLIGHT_DEADLINE_S
+        return verified_pdf_preflight(zot, spec["doi"], _stored_verifier(spec), deadline)
+    except PreflightTimeout:
+        raise _IngestFailure("DUPLICATE_CHECK_TIMEOUT") from None
     except ExistingPdfUnverified:
         # A stored PDF that is not verifiably this article: no publisher request, no write.
         raise BridgeOwnershipError("EXISTING_PDF_UNVERIFIED") from None
