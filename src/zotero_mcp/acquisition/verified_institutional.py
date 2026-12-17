@@ -610,13 +610,15 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
             "ZOTERO_DESTINATION_UNKNOWN",
         )
         # Commit the destination only after it was read successfully: a failed
-        # read leaves the job free to bind a corrected library.
+        # read leaves the job free to bind a corrected library. A successful one
+        # binds it, a duplicate result included, before anything is returned.
         await asyncio.to_thread(require_capability)
         found = await asyncio.to_thread(_preflight, clients[1], spec)
-        if found is not None:
-            return {"status": "duplicate", "zotero_preflight": found}
         checkpoint()
         bound = await asyncio.to_thread(_event, store, job_id, "destination", dest)
+        _require(bound == dest, "ZOTERO_DESTINATION_CHANGED")
+        if found is not None:
+            return {"status": "duplicate", "zotero_preflight": found}
         fresh.append(True)  # This call just checked the DOI under the same lock.
     _require(bound == dest, "ZOTERO_DESTINATION_CHANGED")
 

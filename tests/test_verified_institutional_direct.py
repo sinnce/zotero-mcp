@@ -852,3 +852,63 @@ async def test_cancellation_during_the_dispatch_thread_preflight_sends_no_downlo
     with pytest.raises(asyncio.CancelledError):
         await first
     assert lab.transport.calls == ["download", "lookup"]  # the worker stopped before dispatching
+
+
+# A123-FIX3 ------------------------------------------------------------------------------
+
+
+def _empty_library(tmp_path):
+    empty = FakeZotero(tmp_path / "empty-library.json")
+    empty.library_id = "777777"
+    return empty
+
+
+@pytest.mark.asyncio
+async def test_a_duplicate_in_one_library_binds_the_job_so_another_library_is_refused(lab, tmp_path):
+    """Review P1 (regression): a duplicate found in A, then a replay against an empty B."""
+    stored = _store_elsewhere(lab, tmp_path)
+    found = await lab.run()
+    assert found["status"] == "duplicate" and found["zotero_preflight"]["item_key"] == stored.item_key
+    empty = _empty_library(tmp_path)
+    for ingest in (True, False):
+        assert await lab.run(ingest=ingest, zotero=lambda: (empty, empty)) == {
+            "status": "failed",
+            "error_code": "ZOTERO_DESTINATION_CHANGED",
+        }
+    assert lab.transport.calls == [] and empty.summary(DOI)["writes"] == []
+    assert (await lab.run())["status"] == "duplicate"  # library A still answers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["duplicate", "empty"])
+async def test_concurrent_preflights_of_two_libraries_bind_the_job_once(lab, tmp_path, monkeypatch, first):
+    """Two callers of one job read different libraries (separate DOI locks); A holds the PDF."""
+    _store_elsewhere(lab, tmp_path)
+    empty = _empty_library(tmp_path)
+    gates = {library: (threading.Event(), threading.Event()) for library in (lab.zot.library_id, "777777")}
+    real = mode._preflight
+
+    def gated(zot, spec):
+        entered, go = gates[zot.library_id]
+        entered.set()
+        assert go.wait(20)
+        return real(zot, spec)
+
+    monkeypatch.setattr(mode, "_preflight", gated)
+    in_a = asyncio.ensure_future(lab.run())
+    in_b = asyncio.ensure_future(lab.run(zotero=lambda: (empty, empty)))
+    for entered, _ in gates.values():
+        await _until(entered)
+    changed = {"status": "failed", "error_code": "ZOTERO_DESTINATION_CHANGED"}
+    if first == "duplicate":
+        gates[lab.zot.library_id][1].set()
+        assert (await in_a)["status"] == "duplicate"
+        gates["777777"][1].set()
+        assert await in_b == changed
+        assert lab.transport.calls == [] and empty.summary(DOI)["writes"] == []
+    else:
+        gates["777777"][1].set()
+        assert (await in_b)["status"] == "complete"
+        gates[lab.zot.library_id][1].set()
+        assert await in_a == changed  # the job is B's now: A's duplicate is not its answer
+        assert lab.transport.calls == ["download", "fetch", "ack"] and empty.summary(DOI)["pdfs"] == 1
