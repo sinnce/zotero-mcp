@@ -174,7 +174,10 @@ def download(request, cfg):
         row = journal.get(rid)
         if row and row["request_sha256"] != fingerprint(request):
             raise Fail("INVALID_REQUEST")
-        if row and row["state"] == "staged" and iso(now()) < row["expires_at"]:
+        if row and (row["state"] == "expired" or iso(now()) >= row["expires_at"]):
+            # store.lookup -> replay(): any existing row past expires_at is refused.
+            raise Fail("TRANSFER_EXPIRED")
+        if row and row["state"] == "staged":
             log({"action": "download", "request_id": rid, "replay": True})
             return envelope(row, cfg)
     held = session_lock(request["session_name"], hold=True)
@@ -201,9 +204,18 @@ def download(request, cfg):
                 "accepted_transitions": 0,
             }
         row["attempt"] += 1
-        row["dispatches"] += 1  # charged, durably, immediately before the browser runs
         row["state"] = "writing"
+    if fault("browser_prelaunch_failure"):
+        # browserPrecheck / readiness refusal: returned before beforeLaunch, so no
+        # dispatch is charged; the row stays writing and the session lock is released.
+        log({"action": "download", "request_id": rid, "replay": False, "browser_run": False})
+        raise Fail("CAPABILITY_UNAVAILABLE")
+    with Gate() as journal:
+        journal[rid]["dispatches"] += 1  # chargeDispatch: durable, immediately before the launch
     log({"action": "download", "request_id": rid, "replay": False, "browser_run": True})
+    if fault("browser_no_pdf"):
+        # The browser ran and found no PDF: the charge stays, the row stays writing.
+        raise Fail("NO_PDF")
     if fault("download_detach_while_writing"):
         # The SSH channel dies while the browser still runs. The real program
         # ignores SIGHUP and keeps the session lock until the write ends; here
@@ -246,16 +258,17 @@ def lookup(request, cfg):
         return {"request_id": rid, "state": "absent", "session_lock": "free" if free else "held"}
     if row["request_sha256"] != fingerprint(request):
         raise Fail("INVALID_REQUEST")
+    state = row["state"]
+    if state in ("staged", "reserved", "writing") and iso(now()) >= row["expires_at"]:
+        # replay() refuses a row past expires_at that cleanup has not retired yet.
+        raise Fail("TRANSFER_EXPIRED")
     reply = {
         "request_id": rid,
         "transfer_id": row["transfer_id"],
         "attempt": row["attempt"],
         "dispatches": row["dispatches"],
+        "state": state,
     }
-    state = row["state"]
-    if state == "staged" and iso(now()) >= row["expires_at"]:
-        state = "expired"
-    reply["state"] = state
     if state in ("reserved", "writing"):
         reply["session_lock"] = "free" if session_lock(request["session_name"]) is not None else "held"
     if state == "staged":
@@ -461,11 +474,22 @@ def main():
             else:
                 reply = {"ok": True, "action": action, **lookup(request, cfg)}
         elif action == "health":
+            if set(data) != {"action"}:
+                action = None
+                raise Fail("INVALID_REQUEST")
             reply = {"ok": True, "action": action, "ready": True, "max_bytes": 10485760, "timeout_ms": 60000}
         else:
+            # z.strictObject per action: an unknown or missing key is INVALID_REQUEST.
+            keys = {"action", "request_id", "transfer_id"}
+            if action == "ack":
+                keys |= {"outcome", "intent_bytes", "receipt_bytes"}
+            if set(data) != keys:
+                action = None
+                raise Fail("INVALID_REQUEST")
             request_id = data.get("request_id")
             tid = data.get("transfer_id")
             if not UUID.fullmatch(str(request_id)) or not UUID.fullmatch(str(tid)):
+                action = request_id = None
                 raise Fail("INVALID_REQUEST")
             if action == "fetch":
                 fetch(request_id, tid)

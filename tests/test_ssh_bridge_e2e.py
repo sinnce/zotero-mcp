@@ -203,6 +203,9 @@ def _until_complete(lab, job, first, expect):
 # exact outcome of every attempt until the job completes.
 SCENARIOS = {
     "none": dict(expect=["complete"]),
+    "R0_browser_prelaunch_failure": dict(
+        faults={"browser_prelaunch_failure": 1}, expect=["CAPABILITY_UNAVAILABLE", "complete"]
+    ),
     "R1_download_reply_lost": dict(faults={"download_hang_after_stage": 1}, expect=["TIMEOUT", "complete"]),
     "R1_channel_lost_while_mac_still_writing": dict(
         faults={"download_detach_while_writing": 1},
@@ -336,3 +339,84 @@ def test_wrong_article_is_quarantined_acknowledged_and_replayed_without_ssh(tmp_
     assert lab.zotero_summary()["writes"] == []
     assert os.listdir(lab.owner / "objects") == [] and len(os.listdir(lab.owner / "quarantine")) == 1
     assert os.listdir(lab.owner / "partial") == [] and not (lab.owner / "ingest").exists()
+    # After expiry a replay removes the wrong article's stage on the Mac, once.
+    stage = lab.mac / "producer" / "stage" / (row["transfer_id"] + ".pdf")
+    assert stage.exists()
+    late = {"E2E_CLOCK_OFFSET_S": "1800", "FAKE_MAC_CLOCK_OFFSET_S": "1800"}
+    assert lab.run(job, env=late) == (0, failed)
+    cleanups = [c for c in lab.calls() if c["action"] == "cleanup"]
+    assert len(cleanups) == 1 and cleanups[0]["removed"] == 1 and not stage.exists()
+    invocations = lab.invocations()
+    assert lab.run(job, env=late) == (0, failed)
+    assert lab.invocations() == invocations
+
+
+def _browser_runs(lab):
+    return sum(1 for c in lab.calls() if c.get("browser_run"))
+
+
+def test_a_browser_failure_after_launch_stays_final_with_one_run(tmp_path):
+    lab = Lab(tmp_path)
+    lab.faults(browser_no_pdf=1)
+    job = str(uuid.uuid4())
+    lab.profile(job)
+    failed = (0, {"status": "failed", "error_code": "NO_PDF"})
+    assert lab.run(job) == failed
+    (row,) = lab.journal().values()
+    assert row["state"] == "writing" and row["dispatches"] == 1 and _browser_runs(lab) == 1
+    invocations = lab.invocations()
+    assert lab.run(job) == failed
+    assert lab.invocations() == invocations and _browser_runs(lab) == 1  # recorded: no second run
+    assert lab.zotero_summary()["writes"] == []
+
+
+def test_a_prelaunch_failure_retried_after_expiry_is_final_without_a_browser_run(tmp_path):
+    """The producer refuses any replay of the row past expires_at: the job id ends there."""
+    lab = Lab(tmp_path)
+    lab.faults(browser_prelaunch_failure=1)
+    job = str(uuid.uuid4())
+    lab.profile(job)
+    assert lab.run(job) == (0, {"status": "failed", "error_code": "CAPABILITY_UNAVAILABLE"})
+    (row,) = lab.journal().values()
+    assert row["state"] == "writing" and row["dispatches"] == 0
+    late = {"E2E_CLOCK_OFFSET_S": "1800", "FAKE_MAC_CLOCK_OFFSET_S": "1800"}
+    expired = (0, {"status": "failed", "error_code": "TRANSFER_EXPIRED"})
+    assert lab.run(job, env=late) == expired
+    invocations = lab.invocations()
+    assert lab.run(job, env=late) == expired and lab.invocations() == invocations
+    assert _browser_runs(lab) == 0 and lab.zotero_summary()["writes"] == []
+
+
+def test_a_lost_reply_replayed_after_expiry_is_final_and_costs_no_more_ssh(tmp_path):
+    """emu finding 2: lookup on an expired, not yet retired row is TRANSFER_EXPIRED, recorded once."""
+    lab = Lab(tmp_path)
+    lab.faults(download_hang_after_stage=1)
+    job = str(uuid.uuid4())
+    lab.profile(job)
+    assert lab.run(job)[1]["error_code"] == "TIMEOUT"
+    late = {"E2E_CLOCK_OFFSET_S": "1800", "FAKE_MAC_CLOCK_OFFSET_S": "1800"}
+    expired = (0, {"status": "failed", "error_code": "TRANSFER_EXPIRED"})
+    assert lab.run(job, env=late) == expired
+    invocations = lab.invocations()
+    assert lab.run(job, env=late) == expired and lab.invocations() == invocations
+    assert _browser_runs(lab) == 1
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"action": "health", "extra": 1},
+        {"action": "fetch", "request_id": str(uuid.uuid4()), "transfer_id": str(uuid.uuid4()), "extra": 1},
+        {"action": "cleanup", "request_id": str(uuid.uuid4()), "transfer_id": str(uuid.uuid4()), "extra": 1},
+        {"action": "ack", "request_id": str(uuid.uuid4()), "transfer_id": str(uuid.uuid4()), "outcome": "accepted"},
+    ],
+    ids=["health_extra", "fetch_extra", "cleanup_extra", "ack_missing_proof"],
+)
+def test_the_emulator_refuses_unknown_or_missing_keys_like_the_strict_schema(tmp_path, message):
+    lab = Lab(tmp_path)
+    lab.fake_ssh({"FAKE_MAC_HOME": str(lab.mac), "FAKE_SSH_HOST": SSH_HOST, "FAKE_SSH_COMMAND": SSH_COMMAND})
+    argv = [str(lab.bin / "ssh"), "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", SSH_HOST, SSH_COMMAND]
+    proc = subprocess.run(argv, input=json.dumps(message).encode(), capture_output=True, timeout=30)
+    reply = json.loads(proc.stdout.decode().splitlines()[0])
+    assert proc.returncode == 1 and reply["ok"] is False and reply["error_code"] == "INVALID_REQUEST"
+    assert reply["action"] is None and reply["request_id"] is None
