@@ -177,16 +177,13 @@ def _not_started(method: str | None, error_code: str) -> dict:
 
 
 def _start_zotero_runtime(port: int) -> dict:
-    """Start the real Zotero profile, only if it is shown to serve on the probed ``port``.
+    """Start local Zotero only through a launcher shown to serve the probed ``port``.
 
-    Both launchers start the workstation's real profile (``ZOTERO_REAL_PROFILE``);
-    its prefs.js fixes the port it will listen on.
+    The workstation helper starts its own fixed profile on Zotero's default
+    port, so it is used only for that port. The xvfb fallback launches the
+    verified real profile (``ZOTERO_REAL_PROFILE``), whose prefs.js fixes the
+    port it will listen on.
     """
-    if not _trusted_profile(ZOTERO_REAL_PROFILE):
-        return _not_started(None, "PROFILE_UNVERIFIED")
-    if _profile_port(ZOTERO_REAL_PROFILE) != port:
-        return _not_started(None, ENDPOINT_UNVERIFIED)
-    # The workstation helper checks and serves Zotero's default port only.
     if port == _ZOTERO_DEFAULT_PORT and _trusted_file(ZOTERO_SERVICES_HELPER, executable=True):
         try:
             result = subprocess.run(
@@ -208,6 +205,10 @@ def _start_zotero_runtime(port: int) -> dict:
     xvfb_run = _system_binary("xvfb-run")
     if xvfb_run is None or not _trusted_file(ZOTERO_BINARY, executable=True):
         return _not_started("xvfb-run", "LAUNCHER_UNAVAILABLE")
+    if not _trusted_profile(ZOTERO_REAL_PROFILE):
+        return _not_started("xvfb-run", "PROFILE_UNVERIFIED")
+    if _profile_port(ZOTERO_REAL_PROFILE) != port:
+        return _not_started("xvfb-run", ENDPOINT_UNVERIFIED)
     try:
         process = subprocess.Popen(
             [str(xvfb_run), "-a", str(ZOTERO_BINARY), "-profile", str(ZOTERO_REAL_PROFILE)],
@@ -263,8 +264,9 @@ def _systemd_bridge_bind(systemctl: Path) -> tuple[str, tuple[str, int] | None]:
         return "unknown", None
     try:
         environment = dict(item.split("=", 1) for item in shlex.split(fields.get("Environment", "")) if "=" in item)
-        port = int(environment.get("BRIDGE_PORT", _BRIDGE_DEFAULT_PORT))
-    except ValueError:
+        # Without an explicit BRIDGE_PORT the user manager's environment decides: unknown.
+        port = int(environment["BRIDGE_PORT"])
+    except (KeyError, ValueError):
         return "unknown", None
     return "loaded", (environment.get("BRIDGE_HOST", _BRIDGE_DEFAULT_HOST), port)
 
