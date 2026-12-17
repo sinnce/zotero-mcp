@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import re
+import shlex
 import socket
 import stat
 import subprocess
@@ -14,6 +16,7 @@ from fastmcp import Context
 
 from zotero_mcp._app import mcp
 from zotero_mcp.acquisition.bridge_client import BRIDGE_UNREACHABLE, BridgeClient
+from zotero_mcp.acquisition.pdf_validation import pdf_validator_available
 
 # Workstation layout defaults, relative to the current user's home. The real
 # Zotero profile directory is machine-specific, so the xvfb fallback uses it
@@ -29,6 +32,16 @@ BRIDGE_SERVER_FILE = BRIDGE_REPO / "lib" / "bridge-server.ts"
 _SYSTEM_BIN_DIRS = (Path("/usr/bin"), Path("/bin"), Path("/usr/local/bin"))
 _BUN_CANDIDATES = (Path.home() / ".bun" / "bin" / "bun", Path("/usr/local/bin/bun"), Path("/usr/bin/bun"))
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+# Zotero's built-in HTTP server port unless the profile sets another one.
+_ZOTERO_DEFAULT_PORT = 23119
+_ZOTERO_PORT_PREF = re.compile(
+    r'^\s*user_pref\(\s*"extensions\.zotero\.httpServer\.port"\s*,\s*([0-9]{1,5})\s*\)\s*;', re.M
+)
+# The bridge server's own defaults (opencode-deep-research lib/bridge-server.ts).
+_BRIDGE_DEFAULT_PORT = 9870
+_BRIDGE_DEFAULT_HOST = "127.0.0.1"
+# Recovery declined: the launcher's configured endpoint cannot be shown to equal the probed one.
+ENDPOINT_UNVERIFIED = "ENDPOINT_UNVERIFIED"
 
 
 def _zotero_local_port() -> int:
@@ -69,6 +82,22 @@ def _trusted_profile(path: Path | None) -> bool:
         and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
         and _trusted_file(path / "prefs.js", executable=False)
     )
+
+
+def _profile_port(profile: Path) -> int | None:
+    """The HTTP port the real Zotero profile serves on, from its own prefs.js."""
+    try:
+        with open(profile / "prefs.js", "rb") as stream:
+            text = stream.read(4 * 1024 * 1024 + 1)
+    except OSError:
+        return None
+    if len(text) > 4 * 1024 * 1024:
+        return None
+    ports = _ZOTERO_PORT_PREF.findall(text.decode("utf-8", "replace"))
+    if len(ports) > 1:
+        return None
+    port = int(ports[0]) if ports else _ZOTERO_DEFAULT_PORT
+    return port if 0 < port < 65536 else None
 
 
 def _system_binary(name: str) -> Path | None:
@@ -147,7 +176,16 @@ def _not_started(method: str | None, error_code: str) -> dict:
     return {"method": method, "started": False, "pid": None, "error_code": error_code}
 
 
-def _start_zotero_runtime() -> dict:
+def _start_zotero_runtime(port: int) -> dict:
+    """Start the real Zotero profile, only if it is shown to serve on the probed ``port``.
+
+    Both launchers start the workstation's real profile (``ZOTERO_REAL_PROFILE``);
+    its prefs.js fixes the port it will listen on.
+    """
+    if not _trusted_profile(ZOTERO_REAL_PROFILE):
+        return _not_started(None, "PROFILE_UNVERIFIED")
+    if _profile_port(ZOTERO_REAL_PROFILE) != port:
+        return _not_started(None, ENDPOINT_UNVERIFIED)
     if _trusted_file(ZOTERO_SERVICES_HELPER, executable=True):
         try:
             result = subprocess.run(
@@ -169,8 +207,6 @@ def _start_zotero_runtime() -> dict:
     xvfb_run = _system_binary("xvfb-run")
     if xvfb_run is None or not _trusted_file(ZOTERO_BINARY, executable=True):
         return _not_started("xvfb-run", "LAUNCHER_UNAVAILABLE")
-    if not _trusted_profile(ZOTERO_REAL_PROFILE):
-        return _not_started("xvfb-run", "PROFILE_UNVERIFIED")
     try:
         process = subprocess.Popen(
             [str(xvfb_run), "-a", str(ZOTERO_BINARY), "-profile", str(ZOTERO_REAL_PROFILE)],
@@ -184,29 +220,90 @@ def _start_zotero_runtime() -> dict:
     return {"method": "xvfb-run", "started": True, "pid": process.pid, "error_code": None}
 
 
-def _start_bridge_runtime() -> dict:
+def _bridge_bind(endpoint: dict | None) -> tuple[str, int] | None:
+    """The (host, port) a local bridge server must bind to serve exactly ``endpoint``."""
+    if not endpoint or not endpoint["local"] or endpoint["scheme"] != "http":
+        return None
+    host = "::1" if endpoint["host"] == "::1" else _BRIDGE_DEFAULT_HOST
+    return host, endpoint["port"]
+
+
+def _systemd_bridge_bind(systemctl: Path) -> tuple[str, tuple[str, int] | None]:
+    """``("absent", None)``, ``("unknown", None)`` or ``("loaded", (host, port))`` for the user unit."""
+    try:
+        shown = subprocess.run(
+            [
+                str(systemctl),
+                "--user",
+                "show",
+                "bridge-server",
+                "--property=LoadState",
+                "--property=Environment",
+                "--property=EnvironmentFiles",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown", None
+    if shown.returncode != 0:
+        return "unknown", None
+    fields = {}
+    for line in shown.stdout[:65536].decode("utf-8", "replace").splitlines():
+        name, _, value = line.partition("=")
+        fields[name] = value
+    if fields.get("LoadState") == "not-found":
+        return "absent", None
+    # Values from an EnvironmentFile are invisible here, so the port cannot be established.
+    if fields.get("LoadState") != "loaded" or fields.get("EnvironmentFiles"):
+        return "unknown", None
+    try:
+        environment = dict(item.split("=", 1) for item in shlex.split(fields.get("Environment", "")) if "=" in item)
+        port = int(environment.get("BRIDGE_PORT", _BRIDGE_DEFAULT_PORT))
+    except ValueError:
+        return "unknown", None
+    return "loaded", (environment.get("BRIDGE_HOST", _BRIDGE_DEFAULT_HOST), port)
+
+
+def _start_bridge_runtime(endpoint: dict | None) -> dict:
+    """Start a local bridge that will serve exactly the probed ``endpoint``, or decline."""
+    bind = _bridge_bind(endpoint)
+    if bind is None:
+        return _not_started(None, ENDPOINT_UNVERIFIED)
     systemctl = _system_binary("systemctl")
     if systemctl is not None:
-        try:
-            result = subprocess.run(
-                [str(systemctl), "--user", "start", "bridge-server"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=15,
-                check=False,
-            )
-            if result.returncode == 0:
-                return {"method": "systemctl", "started": True, "pid": None, "error_code": None}
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+        state, unit_bind = _systemd_bridge_bind(systemctl)
+        if state == "unknown" or (state == "loaded" and unit_bind != bind):
+            # A unit exists but serves (or may serve) another endpoint: never start a second bridge.
+            return _not_started("systemctl", ENDPOINT_UNVERIFIED)
+        if state == "loaded":
+            try:
+                result = subprocess.run(
+                    [str(systemctl), "--user", "start", "bridge-server"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return _not_started("systemctl", "HELPER_TIMEOUT")
+            except OSError:
+                return _not_started("systemctl", "LAUNCH_FAILED")
+            if result.returncode != 0:
+                return {**_not_started("systemctl", "HELPER_FAILED"), "returncode": result.returncode}
+            return {"method": "systemctl", "started": True, "pid": None, "error_code": None}
 
     bun = next((candidate for candidate in _BUN_CANDIDATES if _trusted_file(candidate, executable=True)), None)
     if bun is None or not _trusted_file(BRIDGE_SERVER_FILE, executable=False):
         return _not_started("bun", "LAUNCHER_UNAVAILABLE")
     try:
         env = os.environ.copy()
-        env.setdefault("BRIDGE_PORT", "9870")
+        # Bind the fallback to the probed endpoint, never to an ambient or default port.
+        env["BRIDGE_HOST"], env["BRIDGE_PORT"] = bind[0], str(bind[1])
         process = subprocess.Popen(
             [str(bun), "run", "lib/bridge-server.ts"],
             cwd=str(BRIDGE_REPO),
@@ -271,7 +368,7 @@ def ensure_zotero_runtime(
         if state == "refused" and start_if_down:
             if ctx:
                 ctx.info("Zotero local API is not listening; starting the local Zotero runtime")
-            start = _start_zotero_runtime()
+            start = _start_zotero_runtime(port)
             after = _wait_for_http_json(url, wait) if start["started"] else before
         elif not before["healthy"]:
             start = _not_started(None, "NOT_REQUESTED" if state == "refused" else "NOT_DOWN")
@@ -291,11 +388,18 @@ def ensure_zotero_runtime(
         if state == "refused" and start_if_down:
             if ctx:
                 ctx.info("Local bridge server is not listening; starting bridge runtime")
-            start = _start_bridge_runtime()
+            start = _start_bridge_runtime(endpoint)
             after = _wait_for_bridge_ready(client, wait) if start["started"] else before
         elif not before["healthy"]:
             start = _not_started(None, "NOT_REQUESTED" if state == "refused" else "NOT_DOWN")
         result["bridge"] = {"endpoint": endpoint, "state": state, "before": before, "start": start, "after": after}
+
+    # PDF acquisition fails closed without the validator (the ``pdf`` extra).
+    pdf_ready = pdf_validator_available()
+    result["capabilities"] = {"pdf_validation": pdf_ready}
+    if not pdf_ready:
+        result["capabilities"]["pdf_validation_error_code"] = "PDF_VALIDATOR_UNAVAILABLE"
+        result["capabilities"]["remedy"] = 'Install the pdf extra: uv tool install "zotero-mcp-server[pdf]"'
 
     degraded = False
     for service in ("zotero", "bridge"):

@@ -98,7 +98,7 @@ Heavy ML/PDF dependencies are separated into optional extras so the base install
 | Extra | What it adds | Install command |
 |-------|-------------|-----------------|
 | `semantic` | Semantic search via ChromaDB, sentence-transformers, OpenAI/Gemini embeddings | `pip install "zotero-mcp-server[semantic]"` |
-| `pdf` | PDF outline extraction (PyMuPDF) and EPUB annotation support | `pip install "zotero-mcp-server[pdf]"` |
+| `pdf` | **Required for PDF acquisition** (`acquire_paper`, `download_paper_artifact`): structural validation of every acquired PDF. Also PDF outline extraction (PyMuPDF) and EPUB annotation support | `pip install "zotero-mcp-server[pdf]"` |
 | `docling-ocr` | Docling VLM OCR fallback for scanned/math-heavy academic PDFs via OpenAI-compatible vision APIs, with PyMuPDF PDF normalization | `pip install "zotero-mcp-server[docling-ocr]"` |
 | `scite` | [Scite](https://scite.ai) citation intelligence — tallies and retraction alerts (no account needed) | `pip install "zotero-mcp-server[scite]"` |
 | `all` | Everything above | `pip install "zotero-mcp-server[all]"` |
@@ -130,6 +130,12 @@ To enable Docling OCR fallback for `extract_paper_content`, set `OPENROUTER_API_
 ```
 
 If you only need basic library access (search, read, annotate, write), the default install with no extras is all you need.
+
+PDF acquisition needs the `pdf` extra. Every acquired PDF is parsed in a separate, time- and memory-limited process and must load every page without repair. Without PyMuPDF, acquisition fails closed with `PDF_VALIDATOR_UNAVAILABLE`; `ensure_zotero_runtime` reports this as `capabilities.pdf_validation: false`. PyMuPDF is AGPL-licensed, so it stays an optional extra:
+
+```bash
+uv tool install "zotero-mcp-server[pdf]"
+```
 
 #### Updating Your Installation
 

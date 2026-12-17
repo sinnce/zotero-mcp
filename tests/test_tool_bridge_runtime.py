@@ -41,12 +41,22 @@ def _executable(path: Path, body="#!/bin/sh\nexit 0\n", mode=0o700):
     return path
 
 
-def _profile(root: Path, prefs=True):
+def _profile(root: Path, prefs=True, port=None):
     root.mkdir(mode=0o700)
     if prefs:
-        (root / "prefs.js").write_text("// prefs\n")
+        text = "// prefs\n"
+        if port is not None:
+            text += f'user_pref("extensions.zotero.httpServer.port", {port});\n'
+        (root / "prefs.js").write_text(text)
         (root / "prefs.js").chmod(0o600)
     return root
+
+
+def _real_profile(monkeypatch, tmp_path, port=None):
+    """A verified real profile serving the default (or the given) port."""
+    profile = _profile(tmp_path / "real-profile", port=port)
+    monkeypatch.setattr(bridge, "ZOTERO_REAL_PROFILE", profile)
+    return profile
 
 
 # --- healthy and opt-in recovery --------------------------------------------------
@@ -91,7 +101,7 @@ def test_ensure_zotero_runtime_starts_zotero_when_port_refuses(monkeypatch):
     monkeypatch.setattr(
         bridge,
         "_start_zotero_runtime",
-        lambda: {"method": "zotero-services-tmux", "started": True, "pid": None, "error_code": None},
+        lambda port: {"method": "zotero-services-tmux", "started": True, "pid": None, "error_code": None, "port": port},
     )
 
     result = bridge.ensure_zotero_runtime(services=["zotero"], start_if_down=True, wait_seconds=1)
@@ -99,6 +109,7 @@ def test_ensure_zotero_runtime_starts_zotero_when_port_refuses(monkeypatch):
     assert result["status"] == "ok"
     assert result["zotero"]["state"] == "refused"
     assert result["zotero"]["start"]["method"] == "zotero-services-tmux"
+    assert result["zotero"]["start"]["port"] == 23119  # recovery is bound to the probed port
     assert result["zotero"]["after"]["healthy"] is True
 
 
@@ -135,7 +146,7 @@ def test_ensure_zotero_runtime_starts_local_bridge_when_port_refuses(monkeypatch
     monkeypatch.setattr(
         bridge,
         "_start_bridge_runtime",
-        lambda: {"method": "systemctl", "started": True, "pid": None, "error_code": None},
+        lambda endpoint: {"method": "systemctl", "started": True, "pid": None, "error_code": None, "for": endpoint},
     )
 
     result = bridge.ensure_zotero_runtime(services=["bridge"], start_if_down=True, wait_seconds=1)
@@ -143,6 +154,7 @@ def test_ensure_zotero_runtime_starts_local_bridge_when_port_refuses(monkeypatch
     assert probed == [("127.0.0.1", 9870)]
     assert result["status"] == "ok"
     assert result["bridge"]["start"]["method"] == "systemctl"
+    assert result["bridge"]["start"]["for"] == {"scheme": "http", "host": "127.0.0.1", "port": 9870, "local": True}
 
 
 @pytest.mark.parametrize("state", ["timeout", "open"])
@@ -230,18 +242,23 @@ def test_fallback_needs_a_verified_real_profile_even_with_launchers_present(monk
 
     for profile in (None, tmp_path / "missing-profile", _profile(tmp_path / "no-prefs", prefs=False)):
         monkeypatch.setattr(bridge, "ZOTERO_REAL_PROFILE", profile)
-        result = bridge._start_zotero_runtime()
-        assert (result["method"], result["started"], result["error_code"]) == ("xvfb-run", False, "PROFILE_UNVERIFIED")
+        result = bridge._start_zotero_runtime(23119)
+        assert (result["started"], result["error_code"]) == (False, "PROFILE_UNVERIFIED")
 
     linked = tmp_path / "linked-profile"
     linked.symlink_to(_profile(tmp_path / "real-profile"), target_is_directory=True)
     monkeypatch.setattr(bridge, "ZOTERO_REAL_PROFILE", linked)
-    assert bridge._start_zotero_runtime()["error_code"] == "PROFILE_UNVERIFIED"
+    assert bridge._start_zotero_runtime(23119)["error_code"] == "PROFILE_UNVERIFIED"
     popen.assert_not_called()
 
     monkeypatch.setattr(bridge, "ZOTERO_REAL_PROFILE", tmp_path / "real-profile")
     popen.return_value.pid = 4242
-    assert bridge._start_zotero_runtime() == {"method": "xvfb-run", "started": True, "pid": 4242, "error_code": None}
+    assert bridge._start_zotero_runtime(23119) == {
+        "method": "xvfb-run",
+        "started": True,
+        "pid": 4242,
+        "error_code": None,
+    }
     assert popen.call_args[0][0][-1] == str(tmp_path / "real-profile")
 
 
@@ -257,10 +274,11 @@ def test_untrusted_helper_is_not_run(monkeypatch, tmp_path, mode):
     helper = _executable(tmp_path / "zotero-services-tmux", mode=mode)
     monkeypatch.setattr(bridge, "ZOTERO_SERVICES_HELPER", helper)
     monkeypatch.setattr(bridge, "_system_binary", lambda name: None)
+    _real_profile(monkeypatch, tmp_path)
     run = Mock()
     monkeypatch.setattr(bridge.subprocess, "run", run)
 
-    result = bridge._start_zotero_runtime()
+    result = bridge._start_zotero_runtime(23119)
 
     run.assert_not_called()
     assert result["started"] is False
@@ -272,8 +290,9 @@ def test_untrusted_helper_is_not_run(monkeypatch, tmp_path, mode):
 def test_helper_failure_reports_code_not_output(monkeypatch, tmp_path):
     helper = _executable(tmp_path / "zotero-services-tmux", body=f"#!/bin/sh\necho {SECRET} /home/x >&2\nexit 3\n")
     monkeypatch.setattr(bridge, "ZOTERO_SERVICES_HELPER", helper)
+    _real_profile(monkeypatch, tmp_path)
 
-    result = bridge._start_zotero_runtime()
+    result = bridge._start_zotero_runtime(23119)
 
     assert result == {
         "method": "zotero-services-tmux",
@@ -287,7 +306,8 @@ def test_helper_failure_reports_code_not_output(monkeypatch, tmp_path):
 def test_launch_exception_text_is_not_returned(monkeypatch, tmp_path):
     monkeypatch.setattr(bridge, "ZOTERO_SERVICES_HELPER", _executable(tmp_path / "helper"))
     monkeypatch.setattr(bridge.subprocess, "run", Mock(side_effect=OSError(f"{SECRET} /private/path")))
-    result = bridge._start_zotero_runtime()
+    _real_profile(monkeypatch, tmp_path)
+    result = bridge._start_zotero_runtime(23119)
     assert result["error_code"] == "LAUNCH_FAILED"
     assert SECRET not in json.dumps(result)
 
@@ -358,5 +378,178 @@ def test_launcher_output_never_reaches_the_server(monkeypatch, tmp_path):
 
     monkeypatch.setattr(bridge, "ZOTERO_SERVICES_HELPER", _executable(tmp_path / "helper"))
     monkeypatch.setattr(bridge.subprocess, "run", fake_run)
-    assert bridge._start_zotero_runtime()["started"] is True
+    _real_profile(monkeypatch, tmp_path)
+    assert bridge._start_zotero_runtime(23119)["started"] is True
     assert seen["stdout"] is subprocess.DEVNULL and seen["stderr"] is subprocess.DEVNULL
+
+
+# --- recovery is bound to the probed endpoint ----------------------------------------
+
+
+@pytest.mark.parametrize("prefs_port, probed", [(23120, 23119), (None, 23120)])
+def test_zotero_is_not_started_for_a_profile_serving_another_port(monkeypatch, tmp_path, prefs_port, probed):
+    monkeypatch.setattr(bridge, "ZOTERO_SERVICES_HELPER", _executable(tmp_path / "helper"))
+    _real_profile(monkeypatch, tmp_path, port=prefs_port)
+    run, popen = Mock(), Mock()
+    monkeypatch.setattr(bridge.subprocess, "run", run)
+    monkeypatch.setattr(bridge.subprocess, "Popen", popen)
+
+    result = bridge._start_zotero_runtime(probed)
+
+    assert (result["started"], result["error_code"]) == (False, "ENDPOINT_UNVERIFIED")
+    run.assert_not_called()
+    popen.assert_not_called()
+
+
+def test_zotero_profile_port_from_prefs_is_honoured(monkeypatch, tmp_path):
+    monkeypatch.setattr(bridge, "ZOTERO_SERVICES_HELPER", _executable(tmp_path / "helper"))
+    _real_profile(monkeypatch, tmp_path, port=23120)
+    monkeypatch.setattr(bridge.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0))
+    assert bridge._start_zotero_runtime(23120)["started"] is True
+
+
+def test_ambiguous_profile_port_is_unverified(monkeypatch, tmp_path):
+    profile = _real_profile(monkeypatch, tmp_path, port=23119)
+    with open(profile / "prefs.js", "a") as prefs:
+        prefs.write('user_pref("extensions.zotero.httpServer.port", 23120);\n')
+    assert bridge._profile_port(profile) is None
+    assert bridge._start_zotero_runtime(23119)["error_code"] == "ENDPOINT_UNVERIFIED"
+
+
+def _bun_only(monkeypatch, tmp_path):
+    monkeypatch.setattr(bridge, "_system_binary", lambda name: None)
+    bun = _executable(tmp_path / "bun")
+    server = tmp_path / "repo" / "lib" / "bridge-server.ts"
+    server.parent.mkdir(parents=True)
+    server.write_text("// server\n")
+    server.chmod(0o600)
+    monkeypatch.setattr(bridge, "_BUN_CANDIDATES", (bun,))
+    monkeypatch.setattr(bridge, "BRIDGE_REPO", tmp_path / "repo")
+    monkeypatch.setattr(bridge, "BRIDGE_SERVER_FILE", server)
+    popen = Mock()
+    popen.return_value.pid = 99
+    monkeypatch.setattr(bridge.subprocess, "Popen", popen)
+    # subprocess.Popen is global; keep the capability probe's own worker out of it.
+    monkeypatch.setattr(bridge, "pdf_validator_available", lambda: True)
+    return popen
+
+
+def _endpoint(port, host="127.0.0.1", scheme="http"):
+    return {"scheme": scheme, "host": host, "port": port, "local": host in ("127.0.0.1", "localhost", "::1")}
+
+
+def test_bun_fallback_serves_the_probed_port_not_the_default(monkeypatch, tmp_path):
+    """Reviewer repro: refused 127.0.0.1:7777 with BRIDGE_PORT absent launched a bun bridge on 9870."""
+    monkeypatch.delenv("BRIDGE_PORT", raising=False)
+    popen = _bun_only(monkeypatch, tmp_path)
+
+    result = bridge._start_bridge_runtime(_endpoint(7777))
+
+    assert result["started"] is True
+    env = popen.call_args.kwargs["env"]
+    assert (env["BRIDGE_HOST"], env["BRIDGE_PORT"]) == ("127.0.0.1", "7777")
+
+
+def test_ambient_bridge_port_never_overrides_the_probed_endpoint(monkeypatch, tmp_path):
+    monkeypatch.setenv("BRIDGE_PORT", "9870")
+    popen = _bun_only(monkeypatch, tmp_path)
+    bridge._start_bridge_runtime(_endpoint(7777, host="::1"))
+    env = popen.call_args.kwargs["env"]
+    assert (env["BRIDGE_HOST"], env["BRIDGE_PORT"]) == ("::1", "7777")
+
+
+@pytest.mark.parametrize(
+    "endpoint", [None, _endpoint(9870, scheme="https"), _endpoint(9870, host="bridge.example.org")]
+)
+def test_unverifiable_bridge_endpoint_is_declined(monkeypatch, tmp_path, endpoint):
+    popen = _bun_only(monkeypatch, tmp_path)
+    assert bridge._start_bridge_runtime(endpoint)["error_code"] == "ENDPOINT_UNVERIFIED"
+    popen.assert_not_called()
+
+
+def _systemd(monkeypatch, tmp_path, shown: bytes):
+    popen = _bun_only(monkeypatch, tmp_path)
+    systemctl = _executable(tmp_path / "systemctl")
+    monkeypatch.setattr(bridge, "_system_binary", lambda name: systemctl if name == "systemctl" else None)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv[1:4])
+        if argv[2] == "show":
+            return subprocess.CompletedProcess(argv, 0, stdout=shown)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(bridge.subprocess, "run", run)
+    return calls, popen
+
+
+def test_systemd_unit_on_another_port_is_never_started(monkeypatch, tmp_path):
+    calls, popen = _systemd(
+        monkeypatch, tmp_path, b"LoadState=loaded\nEnvironment=PATH=/usr/bin BRIDGE_PORT=9870\nEnvironmentFiles=\n"
+    )
+    result = bridge._start_bridge_runtime(_endpoint(7777))
+    assert (result["method"], result["error_code"]) == ("systemctl", "ENDPOINT_UNVERIFIED")
+    assert ["--user", "start", "bridge-server"] not in calls
+    popen.assert_not_called()
+
+
+def test_systemd_unit_serving_the_probed_endpoint_is_started(monkeypatch, tmp_path):
+    calls, popen = _systemd(
+        monkeypatch, tmp_path, b"LoadState=loaded\nEnvironment=PATH=/usr/bin BRIDGE_PORT=9870\nEnvironmentFiles=\n"
+    )
+    assert bridge._start_bridge_runtime(_endpoint(9870))["method"] == "systemctl"
+    assert ["--user", "start", "bridge-server"] in calls
+    popen.assert_not_called()
+
+
+def test_systemd_unit_with_environment_file_is_unverified(monkeypatch, tmp_path):
+    calls, popen = _systemd(
+        monkeypatch,
+        tmp_path,
+        b"LoadState=loaded\nEnvironment=\nEnvironmentFiles=/home/u/.config/bridge.env (ignore_errors=no)\n",
+    )
+    assert bridge._start_bridge_runtime(_endpoint(9870))["error_code"] == "ENDPOINT_UNVERIFIED"
+    assert ["--user", "start", "bridge-server"] not in calls
+    popen.assert_not_called()
+
+
+def test_absent_systemd_unit_falls_back_to_bound_bun(monkeypatch, tmp_path):
+    calls, popen = _systemd(monkeypatch, tmp_path, b"LoadState=not-found\nEnvironment=\nEnvironmentFiles=\n")
+    assert bridge._start_bridge_runtime(_endpoint(7777))["method"] == "bun"
+    assert popen.call_args.kwargs["env"]["BRIDGE_PORT"] == "7777"
+
+
+# --- PDF acquisition capability ------------------------------------------------------
+
+
+def test_runtime_reports_the_pdf_validation_capability(monkeypatch):
+    monkeypatch.setattr(bridge, "_wait_for_http_json", _healthy_zotero)
+    result = bridge.ensure_zotero_runtime(services=["zotero"])
+    assert result["capabilities"] == {"pdf_validation": True}
+
+
+def test_runtime_flags_a_missing_pdf_extra(monkeypatch):
+    monkeypatch.setattr(bridge, "_wait_for_http_json", _healthy_zotero)
+    monkeypatch.setattr(bridge, "pdf_validator_available", lambda: False)
+    result = bridge.ensure_zotero_runtime(services=["zotero"])
+    assert result["capabilities"]["pdf_validation"] is False
+    assert result["capabilities"]["pdf_validation_error_code"] == "PDF_VALIDATOR_UNAVAILABLE"
+    assert "[pdf]" in result["capabilities"]["remedy"]
+
+
+def test_ensure_runtime_recovers_the_configured_bridge_port_end_to_end(monkeypatch, tmp_path):
+    """Reviewer repro through the tool: BRIDGE_SERVER_URL on :7777 refuses, BRIDGE_PORT is unset."""
+    monkeypatch.setenv("BRIDGE_TOKEN", TOKEN)
+    monkeypatch.setenv("BRIDGE_SERVER_URL", "http://127.0.0.1:7777")
+    monkeypatch.delenv("BRIDGE_PORT", raising=False)
+    monkeypatch.setattr(
+        bridge,
+        "_wait_for_bridge_ready",
+        lambda client, t: {"healthy": False, "error_code": "BRIDGE_UNREACHABLE", "bridge_status": "unreachable"},
+    )
+    monkeypatch.setattr(bridge, "_tcp_state", lambda host, port: "refused")
+    popen = _bun_only(monkeypatch, tmp_path)
+
+    bridge.ensure_zotero_runtime(services=["bridge"], start_if_down=True, wait_seconds=0)
+
+    assert popen.call_args.kwargs["env"]["BRIDGE_PORT"] == "7777"
