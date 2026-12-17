@@ -54,6 +54,19 @@ TRANSIENT = frozenset({"TIMEOUT", BRIDGE_UNREACHABLE, BRIDGE_RESPONSE_INVALID, "
 # lookup found a browser run that ended without staging, and no process holds
 # the session. A new download would re-drive the browser for the same request.
 DISPATCH_UNCERTAIN = "BRIDGE_DISPATCH_UNCERTAIN"
+# Deterministic request refusals: the same request is always refused the same way.
+POLICY_REFUSALS = frozenset(
+    {"DOMAIN_BLOCKED", "URL_SCHEME_BLOCKED", "ADDRESS_BLOCKED", "INVALID_REQUEST", "SESSION_UNKNOWN"}
+)
+
+
+def _never_launched(row: dict) -> bool:
+    """The producer charges ``dispatches`` durably just before it launches the browser
+    and refunds it only when that launch did not happen, so exactly 0 proves no
+    browser run for this request. Anything else (missing, not an int) is uncertain.
+    """
+    dispatches = row.get("dispatches")
+    return type(dispatches) is int and dispatches == 0
 
 
 class SshTransportError(Exception):
@@ -598,9 +611,33 @@ class SshBridge:
         try:
             envelope = self.transport.download(payload)
         except SshTransportError as exc:
-            return _failed(exc.code, rid), exc.code not in TRANSIENT
+            if exc.code in TRANSIENT:
+                return _failed(exc.code, rid), False
+            if exc.code in POLICY_REFUSALS:
+                return _failed(exc.code, rid), True
+            return _failed(exc.code, rid), self._launched(payload)
         result = parse_complete(envelope, rid, domains)
         return (result, True) if result is not None else (_failed(BRIDGE_RESPONSE_INVALID, rid), False)
+
+    def _launched(self, payload: dict) -> bool:
+        """After a download error: whether it may follow a browser launch (then it is final).
+
+        A failure before any launch (a cold capability probe, missing auth, an
+        unresolved destination) leaves no row, or a reserved/writing row with no
+        dispatch charged: it is not final, and the next call re-dispatches through
+        ``_recover`` (lookup, the caller's fresh preflight, the per-request lock).
+        """
+        try:
+            row = self.transport.lookup(payload)
+        except SshTransportError as exc:
+            # Expired is final; otherwise nothing is known yet and ``_recover``
+            # classifies the row on the next call (it never dispatches blind).
+            return exc.code == "TRANSFER_EXPIRED"
+        if row["state"] == "absent":
+            return False
+        if row["state"] in ("reserved", "writing"):
+            return not (row["session_lock"] == "held" or _never_launched(row))
+        return False  # staged, expired or acknowledged: ``_recover`` answers it next.
 
     def _recover(
         self, payload: dict, domains: list[str], before_dispatch: Callable[[], None] | None
@@ -609,6 +646,10 @@ class SshBridge:
         try:
             row = self.transport.lookup(payload)
         except SshTransportError as exc:
+            if exc.code == "TRANSFER_EXPIRED":
+                # The producer refuses any replay of a row past expires_at that it
+                # has not retired yet: the same final answer as state "expired".
+                return _failed("TRANSFER_EXPIRED", rid), True
             # Nothing is known about the row (a lost reply, a busy or briefly
             # failing producer store): never a final answer.
             return _failed(exc.code, rid), False
@@ -628,6 +669,11 @@ class SshBridge:
         if state in ("reserved", "writing"):
             if row["session_lock"] == "held":
                 return _failed("TRANSFER_NOT_READY", rid), False
+            if _never_launched(row):
+                # A failure before any browser launch: like an absent row.
+                if before_dispatch is not None:
+                    before_dispatch()
+                return self._dispatch(payload, domains)
             return _failed(DISPATCH_UNCERTAIN, rid), True
         if state == "expired":
             return _failed("TRANSFER_EXPIRED", rid), True

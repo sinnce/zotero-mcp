@@ -22,6 +22,7 @@ from zotero_mcp.acquisition.bridge_ownership import BridgeOwnershipError, _bytes
 from zotero_mcp.acquisition.remote_ownership import RemoteOwnershipStore, canonical
 from zotero_mcp.acquisition.ssh_bridge_client import (
     DISPATCH_UNCERTAIN,
+    POLICY_REFUSALS,
     SshBridge,
     SshConfig,
     SshTransport,
@@ -410,8 +411,24 @@ def test_lost_reply_is_resolved_by_lookup_never_by_a_blind_redispatch(owner, row
     assert transport.calls == calls
 
 
-@pytest.mark.parametrize("code", ["RECOVERY_REQUIRED", "ACCESS_DENIED", "AUTH_MISSING"])
-def test_remote_refusal_is_recorded_and_never_retried(owner, code):
+def row_reply(state, session_lock="free", **extra):
+    return lambda p: {"request_id": p["request_id"], "state": state, "session_lock": session_lock, **extra}
+
+
+@pytest.mark.parametrize("code", ["RECOVERY_REQUIRED", "ACCESS_DENIED", "AUTH_MISSING", "NO_PDF"])
+def test_a_refusal_after_a_browser_launch_is_recorded_and_never_retried(owner, code):
+    transport = Transport()
+    transport.downloads.append(SshTransportError(code))
+    transport.lookups.append(row_reply("writing", attempt=1, dispatches=1))  # the browser ran
+    bridge, _ = bridge_for(owner, transport)
+    req = request()
+    assert bridge.download_sync(req).error_code == code
+    assert bridge.download_sync(req).error_code == code
+    assert transport.calls == ["download", "lookup"]
+
+
+@pytest.mark.parametrize("code", sorted(POLICY_REFUSALS))
+def test_a_deterministic_policy_refusal_is_final_without_a_lookup(owner, code):
     transport = Transport()
     transport.downloads.append(SshTransportError(code))
     bridge, _ = bridge_for(owner, transport)
@@ -419,6 +436,82 @@ def test_remote_refusal_is_recorded_and_never_retried(owner, code):
     assert bridge.download_sync(req).error_code == code
     assert bridge.download_sync(req).error_code == code
     assert transport.calls == ["download"]
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        row_reply("absent"),
+        row_reply("writing", attempt=1, dispatches=0),
+        row_reply("reserved", attempt=0, dispatches=0),
+    ],
+    ids=["absent", "writing_never_launched", "reserved_never_launched"],
+)
+@pytest.mark.parametrize("code", ["CAPABILITY_UNAVAILABLE", "AUTH_MISSING", "DESTINATION_UNRESOLVED"])
+def test_a_failure_before_any_browser_launch_is_retried_once_through_the_preflight(owner, code, row):
+    """emu finding 1: a pre-launch Mac failure must not burn the job id."""
+    transport = Transport()
+    transport.downloads += [SshTransportError(code), complete]
+    transport.lookups += [row, row]
+    bridge, store = bridge_for(owner, transport)
+    req = request()
+    hooks = []
+    assert bridge.download_sync(req, before_dispatch=lambda: hooks.append("preflight")).error_code == code
+    assert store.dispatch_record(req.request_id, "answer") is None and hooks == ["preflight"]
+    assert bridge.download_sync(req, before_dispatch=lambda: hooks.append("preflight")).status == "complete"
+    assert hooks == ["preflight", "preflight"]  # the re-dispatch ran a fresh preflight first
+    assert transport.calls == ["download", "lookup", "lookup", "download"]
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        row_reply("writing", attempt=1),  # no dispatches field
+        row_reply("writing", attempt=1, dispatches=False),  # JSON false is not 0
+        row_reply("writing", attempt=1, dispatches="0"),
+        row_reply("writing", attempt=1, dispatches=2),
+    ],
+    ids=["missing", "false", "string", "two"],
+)
+def test_an_uncertain_dispatch_count_is_never_re_dispatched(owner, row):
+    transport = Transport()
+    transport.downloads.append(SshTransportError("CAPABILITY_UNAVAILABLE"))
+    transport.lookups.append(row)
+    bridge, _ = bridge_for(owner, transport)
+    req = request()
+    assert bridge.download_sync(req).error_code == "CAPABILITY_UNAVAILABLE"
+    assert bridge.download_sync(req).error_code == "CAPABILITY_UNAVAILABLE"  # recorded, final
+    assert transport.calls == ["download", "lookup"]
+
+
+def test_a_held_session_or_a_failed_lookup_after_a_download_error_decides_on_the_next_call(owner):
+    transport = Transport()
+    transport.downloads += [SshTransportError("CAPABILITY_UNAVAILABLE")]
+    transport.lookups += [
+        row_reply("writing", "held", attempt=1, dispatches=0),
+        SshTransportError("BRIDGE_UNREACHABLE"),
+        row_reply("writing", attempt=1, dispatches=1),
+    ]
+    bridge, store = bridge_for(owner, transport)
+    req = request()
+    assert bridge.download_sync(req).error_code == "CAPABILITY_UNAVAILABLE"
+    assert store.dispatch_record(req.request_id, "answer") is None
+    assert bridge.download_sync(req).error_code == "BRIDGE_UNREACHABLE"  # the lookup failed: not final
+    assert bridge.download_sync(req).error_code == DISPATCH_UNCERTAIN  # the browser ran: final
+    assert transport.calls == ["download", "lookup", "lookup", "lookup"]
+
+
+def test_an_expired_row_on_lookup_is_final(owner):
+    """emu finding 2: a lookup on an expired, not yet retired row is the TRANSFER_EXPIRED error line."""
+    transport = Transport()
+    transport.downloads.append(SshTransportError("TIMEOUT"))
+    transport.lookups.append(SshTransportError("TRANSFER_EXPIRED"))
+    bridge, _ = bridge_for(owner, transport)
+    req = request()
+    assert bridge.download_sync(req).error_code == "TIMEOUT"
+    assert bridge.download_sync(req).error_code == "TRANSFER_EXPIRED"
+    assert bridge.download_sync(req).error_code == "TRANSFER_EXPIRED"
+    assert transport.calls == ["download", "lookup"]  # recorded: no SSH call on later replays
 
 
 def test_session_busy_is_not_recorded_and_retries_through_lookup(owner):
