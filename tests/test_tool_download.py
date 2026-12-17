@@ -83,6 +83,7 @@ class TestBridgeFallback:
         loc = AccessLocation(
             url=url,
             access_method="institutional",
+            resolver_name="institutional",
             requires_session=requires_session,
             session_kind="libproxy",
         )
@@ -144,6 +145,7 @@ class TestBridgeFallback:
 
     async def test_http_path_unaffected(self, tmp_path):
         resolution = self._make_resolution(requires_session=False, url="https://arxiv.org/pdf/2301.00001.pdf")
+        (tmp_path / "paper.pdf").write_bytes(b"%PDF-" + b"x" * 2043)
         mock_artifact = ArtifactDownload(
             file_path=tmp_path / "paper.pdf",
             content_type="application/pdf",

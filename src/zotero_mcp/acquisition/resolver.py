@@ -20,6 +20,29 @@ logger = logging.getLogger(__name__)
 
 _URL_TRANSLATORS = build_default_url_translator_registry()
 
+# Stable resolver identities stamped onto AccessLocation.resolver_name.
+RESOLVER_UNPAYWALL = "unpaywall"
+RESOLVER_SEMANTIC_SCHOLAR = "semantic_scholar"
+RESOLVER_PMC_OA = "pmc_oa"
+RESOLVER_ARXIV = "arxiv"
+RESOLVER_INSTITUTIONAL = "institutional"
+RESOLVER_DIRECT_URL = "direct_url"
+RESOLVER_TRANSLATION_SERVER = "translation_server"
+
+
+def _stamp_resolver(locations, best_location, resolver_name: str) -> None:
+    """Stamp the actual producing resolver onto every location it returned.
+
+    ``best_location`` is stamped as well, even when it is not an element of
+    ``locations``. Existing identities are never overwritten.
+    """
+    candidates = list(locations or [])
+    if best_location is not None:
+        candidates.append(best_location)
+    for loc in candidates:
+        if loc is not None and getattr(loc, "resolver_name", None) is None:
+            loc.resolver_name = resolver_name
+
 
 def _metadata_from_translation_item(item: dict) -> dict:
     metadata: dict = {}
@@ -62,6 +85,7 @@ def _locations_from_translation_item(item: dict):
             AccessLocation(
                 url=url,
                 access_method="translation-server",
+                resolver_name=RESOLVER_TRANSLATION_SERVER,
             )
         )
     return locations
@@ -131,12 +155,14 @@ async def resolve_access(
     if canonical.type == "doi":
         client = UnpaywallClient(email=config.unpaywall_email)
         result = await client.resolve(canonical.value)
+        _stamp_resolver(result.locations, result.best_location, RESOLVER_UNPAYWALL)
         locations.extend(result.locations)
         best_location = result.best_location
         metadata.update(result.metadata)
 
         s2 = SemanticScholarResolver(config)
         s2_result = await s2.resolve(canonical.value)
+        _stamp_resolver(s2_result.locations, s2_result.best_location, RESOLVER_SEMANTIC_SCHOLAR)
         locations.extend(s2_result.locations)
         if best_location is None and s2_result.best_location:
             best_location = s2_result.best_location
@@ -146,6 +172,7 @@ async def resolve_access(
 
         pmc = PMCOAResolver(config)
         pmc_result = await pmc.resolve(canonical.value)
+        _stamp_resolver(pmc_result.locations, pmc_result.best_location, RESOLVER_PMC_OA)
         locations.extend(pmc_result.locations)
         if best_location is None and pmc_result.best_location:
             best_location = pmc_result.best_location
@@ -154,7 +181,12 @@ async def resolve_access(
             from .types import AccessLocation
 
             locations.extend(translated_locations)
-            direct_location = AccessLocation(url=source_url, access_method="direct")
+            _stamp_resolver(translated_locations, None, RESOLVER_TRANSLATION_SERVER)
+            direct_location = AccessLocation(
+                url=source_url,
+                access_method="direct",
+                resolver_name=RESOLVER_DIRECT_URL,
+            )
             locations.append(direct_location)
             if best_location is None and translated_locations:
                 best_location = translated_locations[0]
@@ -164,6 +196,7 @@ async def resolve_access(
     elif canonical.type == "arxiv":
         resolver = ArxivResolver()
         result = await resolver.resolve(canonical.value)
+        _stamp_resolver(result.locations, result.best_location, RESOLVER_ARXIV)
         locations.extend(result.locations)
         best_location = result.best_location
         metadata.update(result.metadata)
@@ -171,13 +204,21 @@ async def resolve_access(
     elif canonical.type == "url":
         from .types import AccessLocation
 
-        locations.append(AccessLocation(url=canonical.value, access_method="direct"))
+        locations.append(
+            AccessLocation(
+                url=canonical.value,
+                access_method="direct",
+                resolver_name=RESOLVER_DIRECT_URL,
+            )
+        )
+        _stamp_resolver(translated_locations, None, RESOLVER_TRANSLATION_SERVER)
         locations.extend(translated_locations)
         best_location = locations[0]
 
     if canonical.type == "doi" and config.institutional_access.enabled:
         inst = InstitutionalResolver(config)
         inst_result = await inst.resolve(canonical.value, metadata)
+        _stamp_resolver(inst_result.locations, inst_result.best_location, RESOLVER_INSTITUTIONAL)
         locations.extend(inst_result.locations)
         if best_location is None and inst_result.best_location:
             best_location = inst_result.best_location

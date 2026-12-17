@@ -308,6 +308,8 @@ def ingest_paper(
         "fallback_reason",
         "license",
         "has_fulltext",
+        "sha256",
+        "byte_count",
     ]:
         val = getattr(provenance, field, None)
         if val is not None:

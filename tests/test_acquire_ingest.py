@@ -17,6 +17,22 @@ from zotero_mcp.tools.acquire_paper import acquire_paper
 
 READY_HEALTH = BridgeHealthResult(True, "http://127.0.0.1:9870", "ready", "Bridge is ready.")
 
+_SYNTHETIC_PDF = b"%PDF-1.4\n% synthetic offline test artifact\n%%EOF\n"
+_ARTIFACT_DIR: dict = {}
+
+
+@pytest.fixture(autouse=True)
+def _synthetic_artifact_dir(tmp_path):
+    _ARTIFACT_DIR["path"] = tmp_path
+    yield
+    _ARTIFACT_DIR.pop("path", None)
+
+
+def synthetic_file(name="paper.pdf", content=_SYNTHETIC_PDF) -> str:
+    path = _ARTIFACT_DIR["path"] / name
+    path.write_bytes(content)
+    return str(path)
+
 
 @pytest.fixture
 def mock_ctx():
@@ -31,6 +47,7 @@ def make_resolution(metadata=None, requires_session=False, identifier_type="doi"
         url="https://example.com/paper.pdf",
         access_method="oa",
         requires_session=requires_session,
+        resolver_name="unpaywall",
     )
     return AccessResolution(
         identifier_type=identifier_type,
@@ -41,11 +58,13 @@ def make_resolution(metadata=None, requires_session=False, identifier_type="doi"
     )
 
 
-def make_download_result(file_path="/tmp/paper.pdf"):
+def make_download_result(file_path=None):
+    if file_path is None:
+        file_path = synthetic_file()
     return ArtifactDownload(
         file_path=Path(file_path),
         content_type="application/pdf",
-        size_bytes=1000,
+        size_bytes=Path(file_path).stat().st_size,
     )
 
 
@@ -158,8 +177,8 @@ class TestAcquireIngest:
 
         assert result["status"] == "complete"
         assert "zotero_item_key" in result
-        mock_zot.create_items.assert_called_once()
-        template = mock_zot.create_items.call_args[0][0][0]
+        # The first write is the parent item; the second is its attachment.
+        template = mock_zot.create_items.call_args_list[0][0][0][0]
         assert "[Paper Ingest Provenance]" in template.get("extra", "")
 
     async def test_partial_metadata(self, mock_ctx):

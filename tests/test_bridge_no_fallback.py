@@ -75,7 +75,9 @@ def _echoing_post(error: dict):
 
 
 def _resolution(url: str = "https://publisher.example/paper.pdf", **location_fields) -> AccessResolution:
-    location = AccessLocation(url=url, access_method="institutional", **location_fields)
+    location = AccessLocation(
+        url=url, access_method="institutional", **{"resolver_name": "institutional", **location_fields}
+    )
     return AccessResolution(
         identifier_type="doi",
         identifier_value="10.1000/example",

@@ -130,6 +130,7 @@ def _resolution(metadata=None) -> AccessResolution:
     location = AccessLocation(
         url="https://publisher.example/paper.pdf",
         access_method="institutional",
+        resolver_name="institutional",
         requires_session=True,
     )
     return AccessResolution(
@@ -302,6 +303,7 @@ def test_explicit_invalid_token_is_configured_but_invalid(monkeypatch, auth_toke
 
 
 def _direct_downloader(tmp_path):
+    (tmp_path / "direct.pdf").write_bytes(b"%")
     downloader = MagicMock()
     downloader.download = AsyncMock(
         return_value=ArtifactDownload(file_path=tmp_path / "direct.pdf", content_type="application/pdf", size_bytes=1)

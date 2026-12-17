@@ -162,6 +162,7 @@ async def test_acquire_tool_recovers_exact_owned_job_before_resolver_after_lost_
     location = AccessLocation(
         url=URL,
         access_method="institutional",
+        resolver_name="institutional",
         requires_session=direct_paywall,
         session_kind="libproxy" if direct_paywall else None,
     )

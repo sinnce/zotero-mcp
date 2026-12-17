@@ -15,6 +15,7 @@ def _resolution() -> AccessResolution:
     location = AccessLocation(
         url="https://publisher.example/paper.pdf",
         access_method="institutional",
+        resolver_name="institutional",
         requires_session=True,
     )
     return AccessResolution(
@@ -82,6 +83,7 @@ def _libproxy_resolution() -> AccessResolution:
     location = AccessLocation(
         url="https://libproxy.snu.ac.kr/link.n2s?url=https%3A%2F%2Fdoi.org%2F10.1000%2Fexample",
         access_method="institutional",
+        resolver_name="institutional",
         requires_session=True,
         session_kind="libproxy",
     )

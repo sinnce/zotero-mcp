@@ -283,6 +283,7 @@ async def test_bridge_institutional(bridge_artifact, tmp_path, monkeypatch):
     loc = AccessLocation(
         url="https://libproxy.snu.ac.kr/link.n2s?url=https://publisher.example.com/10.xxx/institutional-only",
         access_method="institutional",
+        resolver_name="institutional",
         requires_session=True,
         session_kind="libproxy",
     )

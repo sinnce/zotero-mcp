@@ -26,27 +26,25 @@ async def resolve_paper_access(identifier: str, ctx: Context) -> str:
 
     lines.append(f"Locations found: {len(result.locations)}")
 
-    if result.best_location:
-        lines.append(f"Best URL: {result.best_location.url}")
-        lines.append(f"Access method: {result.best_location.access_method}")
-        if result.best_location.license:
-            lines.append(f"License: {result.best_location.license}")
+    best = result.best_location
+    if best:
+        lines.append(f"Best URL: {best.url}")
+        lines.append(f"Access method: {best.access_method}")
+        if best.license:
+            lines.append(f"License: {best.license}")
     else:
         lines.append("No open-access location found.")
 
     lines.append("")
     lines.append("[Paper Ingest Provenance - resolve step]")
-    lines.append(f"access_source: {result.identifier_type}")
-    if result.best_location:
-        resolver_names = {
-            "doi": "Unpaywall OA",
-            "arxiv": "arXiv API",
-            "url": "Direct URL",
-        }
-        resolver_name = resolver_names.get(result.identifier_type)
-        if resolver_name:
-            lines.append(f"resolver_name: {resolver_name}")
-        if result.best_location.license:
-            lines.append(f"license: {result.best_location.license}")
+    if best:
+        # Identity is derived only from the actually selected location; it is
+        # never inferred from the identifier type.
+        lines.append(f"access_source: {best.access_method or 'unknown'}")
+        lines.append(f"resolver_name: {getattr(best, 'resolver_name', None) or 'unknown'}")
+        lines.append(f"license: {best.license or 'unknown'}")
+    else:
+        lines.append("access_source: none")
+        lines.append("resolver_name: none")
 
     return "\n".join(lines)

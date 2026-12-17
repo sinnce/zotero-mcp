@@ -17,8 +17,10 @@ def mock_ctx():
     return MagicMock()
 
 
-def _oa_resolution(identifier_type="doi", license_str="cc-by"):
-    loc = AccessLocation(url="https://example.com/paper.pdf", access_method="oa", license=license_str)
+def _oa_resolution(identifier_type="doi", license_str="cc-by", resolver_name="unpaywall"):
+    loc = AccessLocation(
+        url="https://example.com/paper.pdf", access_method="oa", license=license_str, resolver_name=resolver_name
+    )
     return AccessResolution(
         identifier_type=identifier_type,
         identifier_value="10.xxx/test",
@@ -60,13 +62,15 @@ class TestResolveProvenance:
             result = await resolve_paper_access("10.xxx/test", mock_ctx)
         assert "[Paper Ingest Provenance - resolve step]" in result
 
-    async def test_resolve_access_source_matches_identifier_type(self, mock_ctx):
+    async def test_resolve_access_source_matches_selected_location(self, mock_ctx):
+        # Identity comes from the selected location, never from the identifier type.
         with patch(
             "zotero_mcp.acquisition.resolver.resolve_access",
             new=AsyncMock(return_value=_oa_resolution("doi")),
         ):
             result = await resolve_paper_access("10.xxx/test", mock_ctx)
-        assert "access_source: doi" in result
+        assert "access_source: oa" in result
+        assert "access_source: doi" not in result
 
     async def test_resolve_unpaywall_resolver_name_for_doi(self, mock_ctx):
         with patch(
@@ -74,11 +78,11 @@ class TestResolveProvenance:
             new=AsyncMock(return_value=_oa_resolution("doi", "cc-by-4.0")),
         ):
             result = await resolve_paper_access("10.xxx/test", mock_ctx)
-        assert "resolver_name: Unpaywall OA" in result
+        assert "resolver_name: unpaywall" in result
         assert "license: cc-by-4.0" in result
 
     async def test_resolve_arxiv_api_resolver_name(self, mock_ctx):
-        loc = AccessLocation(url="https://arxiv.org/pdf/2301.00001.pdf", access_method="oa")
+        loc = AccessLocation(url="https://arxiv.org/pdf/2301.00001.pdf", access_method="oa", resolver_name="arxiv")
         resolution = AccessResolution(
             identifier_type="arxiv",
             identifier_value="2301.00001",
@@ -91,10 +95,10 @@ class TestResolveProvenance:
             new=AsyncMock(return_value=resolution),
         ):
             result = await resolve_paper_access("2301.00001", mock_ctx)
-        assert "access_source: arxiv" in result
-        assert "resolver_name: arXiv API" in result
+        assert "access_source: oa" in result
+        assert "resolver_name: arxiv" in result
 
-    async def test_resolve_no_best_location_omits_resolver_name(self, mock_ctx):
+    async def test_resolve_no_best_location_reports_no_resolver(self, mock_ctx):
         resolution = AccessResolution(
             identifier_type="doi",
             identifier_value="10.xxx/closed",
@@ -108,7 +112,7 @@ class TestResolveProvenance:
         ):
             result = await resolve_paper_access("10.xxx/closed", mock_ctx)
         assert "[Paper Ingest Provenance - resolve step]" in result
-        assert "resolver_name" not in result
+        assert "resolver_name: none" in result
 
 
 class TestExtractProvenance:
