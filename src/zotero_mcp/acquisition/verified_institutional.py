@@ -184,9 +184,20 @@ def _event(store, job, kind, proposed=None):
         store.requests_directory() as directory,
         _record(directory, job + ".institutional-" + kind + ".json", proposed, 16384) as saved,
     ):
-        if kind != "dispatch" and proposed is not None:
+        if kind not in _COMPARED_BY_CALLER and proposed is not None:
             _require(saved == proposed, "STORAGE_FAILURE")
         return saved
+
+
+# Create-once records whose first value wins and whose callers compare it themselves.
+_COMPARED_BY_CALLER = ("dispatch", "destination")
+
+
+def _destination(zot):
+    """The library a job reads for its DOI preflight and writes its PDF to."""
+    dest = {k: str(getattr(zot, k, "") or "") for k in ("endpoint", "library_type", "library_id")}
+    _require(all(dest.values()), "ZOTERO_LIBRARY_UNAVAILABLE")
+    return dest
 
 
 def _read_owned(store, receipt):
@@ -476,6 +487,12 @@ async def acquire_verified_institutional(identifier, session_name, job_id, inges
 async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, clients, ingest):
     store, bridge = owner.store, owner.bridge
     direct = spec["version"] == 2
+    # A profile "library" must name the actual destination; the legacy local
+    # instance block (port, server ID, collection, storage root) cannot, so it is
+    # refused (not migrated) before any job state is written.
+    dest = _destination(clients[1])
+    if "library" in spec:
+        _require(spec["library"] == dest, "ZOTERO_DESTINATION_MISMATCH")
     identity = tool_job_identity(store, job_id, identifier, session_name, None, False)
     scope_hash = hashlib.sha256(_encode(spec)).hexdigest()
     label = "verified_institutional_v2" if direct else "verified_institutional_v1"
@@ -483,6 +500,10 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
     request = BridgeDownloadRequest(spec["doi"], url, session_name, allowed_domains=hosts)
     binding = await asyncio.to_thread(bind_candidates, store, identity, [(request, job_id, "institutional", "")], None)
     request.request_id = binding["candidates"][0]["request_id"]
+    # The job's library is bound durably before its first preflight and any
+    # ingest. A replay against another library is refused, never written there.
+    bound = await asyncio.to_thread(_event, store, job_id, "destination", dest)
+    _require(bound == dest, "ZOTERO_DESTINATION_CHANGED")
 
     def before_dispatch():
         # A fresh DOI preflight, under the per-DOI lock, immediately before any
@@ -549,7 +570,14 @@ async def _acquire(owner, spec, url, hosts, session_name, job_id, identifier, cl
         "ack_boundary": "verified_owner_pdf",
     }
     if ingest:
-        out["library_receipt"] = await asyncio.to_thread(
-            _ingest, clients, spec, receipt, body, _note_lines(spec, proof), store.owner_root
-        )
+        library = await asyncio.to_thread(_event, store, job_id, "library")
+        if library is None:
+            library = await asyncio.to_thread(
+                _ingest, clients, spec, receipt, body, _note_lines(spec, proof), store.owner_root
+            )
+            library["library"] = dest
+            # The verified library receipt is durable: a replay returns it unchanged.
+            await asyncio.to_thread(_event, store, job_id, "library", library)
+        _require(library["library"] == dest and library["sha256"] == receipt.sha256, "STORAGE_FAILURE")
+        out["library_receipt"] = library
     return out

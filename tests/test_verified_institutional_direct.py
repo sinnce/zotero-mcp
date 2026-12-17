@@ -400,6 +400,59 @@ async def test_acquisition_only_job_checks_the_library_before_any_dispatch(lab, 
     assert lab.transport.calls == []
 
 
+class Unreachable:
+    """A library client whose every call fails: proves a replay never touches Zotero."""
+
+    def __init__(self, zot):
+        self.endpoint, self.library_type, self.library_id = zot.endpoint, zot.library_type, zot.library_id
+
+    def __getattr__(self, name):
+        raise AssertionError(f"replay called Zotero: {name}")
+
+
+@pytest.mark.asyncio
+async def test_a_replay_against_another_library_is_refused_and_writes_nothing(lab, tmp_path):
+    done = await lab.run()
+    assert done["status"] == "complete"
+    receipt = done["library_receipt"]
+    assert receipt["library"] == {"endpoint": lab.zot.endpoint, "library_type": "users", "library_id": "424242"}
+    # The verified library receipt is durable: a replay returns it without any Zotero call.
+    same = Unreachable(lab.zot)
+    assert await lab.run(zotero=lambda: (same, same)) == done
+    other = FakeZotero(tmp_path / "other-library.json")
+    other.library_id = "777777"
+    calls = list(lab.transport.calls)
+    assert await lab.run(zotero=lambda: (other, other)) == {
+        "status": "failed",
+        "error_code": "ZOTERO_DESTINATION_CHANGED",
+    }
+    assert other.summary(DOI)["writes"] == [] and lab.transport.calls == calls
+    # Acquisition-only replays are bound too.
+    assert (await lab.run(ingest=False, zotero=lambda: (other, other)))["error_code"] == "ZOTERO_DESTINATION_CHANGED"
+
+
+@pytest.mark.asyncio
+async def test_the_first_call_binds_the_library_even_when_it_fails_before_dispatch(lab, tmp_path):
+    lab.transport.download_errors.append("SESSION_BUSY")
+    assert (await lab.run())["error_code"] == "SESSION_BUSY"
+    other = FakeZotero(tmp_path / "other-library.json")
+    other.library_id = "777777"
+    lab.transport.lookups.append({"state": "absent", "session_lock": "free"})
+    assert (await lab.run(zotero=lambda: (other, other)))["error_code"] == "ZOTERO_DESTINATION_CHANGED"
+    assert lab.transport.calls == ["download"]
+
+
+@pytest.mark.asyncio
+async def test_an_enrolled_library_must_be_the_actual_destination(lab):
+    legacy = {"collection_key": "ABCD2345", "zotero_port": 23120, "zotero_server_id": "Abcde1234567", "storage_root": "/x"}
+    assert (await lab.run(library=legacy)) == {"status": "failed", "error_code": "ZOTERO_DESTINATION_MISMATCH"}
+    elsewhere = {"endpoint": lab.zot.endpoint, "library_type": "groups", "library_id": "424242"}
+    assert (await lab.run(library=elsewhere))["error_code"] == "ZOTERO_DESTINATION_MISMATCH"
+    assert lab.transport.calls == [] and lab.zot.summary(DOI)["writes"] == []
+    actual = {"endpoint": lab.zot.endpoint, "library_type": "users", "library_id": "424242"}
+    assert (await lab.run(library=actual))["status"] == "complete"
+
+
 @pytest.mark.asyncio
 async def test_unavailable_zotero_writer_stops_before_dispatch(lab):
     def broken():

@@ -209,12 +209,8 @@ async def test_acquisition_only_without_a_readable_library_sends_nothing(case, m
 async def test_library_failure_is_never_reported_as_success(case, monkeypatch, tmp_path):
     # Download and persistence are separate: a verified, acknowledged download
     # whose library write cannot be verified fails the call with no receipt.
-    # The library is written only through ingest_paper (Linux is the only writer);
-    # the profile's legacy "library" block is accepted but no longer used.
+    # The library is written only through ingest_paper (Linux is the only writer).
     run, remote, path = case
-    profile = json.loads(path.read_text())
-    profile["library"] = {"fixture": "synthetic"}
-    path.write_text(json.dumps(profile))
     library = importlib.import_module("zotero_mcp.acquisition.institutional_library")
     monkeypatch.setattr(library, "store_verified_pdf", Mock(side_effect=AssertionError("not this path")))
     monkeypatch.setenv("ZOTERO_MCP_LOCK_DIR", str(tmp_path / "locks"))
@@ -236,6 +232,23 @@ async def test_library_failure_is_never_reported_as_success(case, monkeypatch, t
     assert (stored["parents"], stored["pdfs"], stored["notes"]) == (1, 1, 1)
     assert stored["pdf_sha256"] == [hashlib.sha256(remote["body"]).hexdigest()]
     assert done["library_receipt"]["zotero_attachment_key"] and done["provenance"]["route"] == "ezproxy"
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_library_enrollment_is_refused_before_transport(case):
+    """The old local-instance block cannot name the Web API destination: refused, not migrated."""
+    run, remote, path = case
+    profile = json.loads(path.read_text())
+    profile["library"] = {
+        "collection_key": "ABCD2345",
+        "zotero_port": 23120,
+        "zotero_server_id": "Abcde1234567",
+        "storage_root": "/absolute/private/isolated-library/storage",
+    }
+    path.write_text(json.dumps(profile))
+    for ingest in (True, False):
+        assert await run(auto_ingest=ingest) == {"status": "failed", "error_code": "ZOTERO_DESTINATION_MISMATCH"}
+    assert remote["downloads"] == remote["acks"] == 0
 
 
 @pytest.mark.asyncio
