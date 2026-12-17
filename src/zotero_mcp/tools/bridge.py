@@ -11,7 +11,7 @@ import httpx
 from fastmcp import Context
 
 from zotero_mcp._app import mcp
-from zotero_mcp.acquisition.bridge_client import BridgeClient
+from zotero_mcp.acquisition.bridge_client import BRIDGE_UNREACHABLE, BridgeClient
 
 # Workstation layout defaults, relative to the current user's home. The real
 # Zotero profile directory is machine-specific, so the xvfb fallback uses it
@@ -45,6 +45,22 @@ def _wait_for_http_json(url: str, timeout_seconds: float) -> dict:
 
         if time.monotonic() >= deadline:
             return {"healthy": False, "status_code": None, "error": last_error}
+        time.sleep(0.5)
+
+
+def _wait_for_bridge_ready(client: BridgeClient, timeout_seconds: float) -> dict:
+    """Poll the bridge's authenticated readiness endpoint through the 2.0.0 client.
+
+    The bridge refuses every request without the caller token, so a bare GET
+    cannot tell a running bridge from a stopped one.
+    """
+    deadline = time.monotonic() + max(timeout_seconds, 0)
+    while True:
+        health = client.health()
+        if health.available:
+            return {"healthy": True, "status_code": None, "error": None, "error_code": None}
+        if time.monotonic() >= deadline:
+            return {"healthy": False, "status_code": None, "error": health.message, "error_code": health.error_code}
         time.sleep(0.5)
 
 
@@ -174,15 +190,18 @@ def ensure_zotero_runtime(
         result["zotero"] = {"url": url, "before": before, "start": start, "after": after}
 
     if "bridge" in selected:
-        url = "http://127.0.0.1:9870/bridge/health"
-        before = _wait_for_http_json(url, 0)
+        client = BridgeClient()
+        url = f"{client.base_url}/bridge/health/ready"
+        before = _wait_for_bridge_ready(client, 0)
         start = {"method": None, "started": False, "pid": None, "error": None}
         after = before
-        if not before["healthy"] and start_if_down:
+        # Only a transport failure means the bridge is down; a missing token, a
+        # refused token or a bad URL is a configuration error a restart cannot fix.
+        if not before["healthy"] and start_if_down and before["error_code"] == BRIDGE_UNREACHABLE:
             if ctx:
                 ctx.info("Bridge server is down; starting bridge runtime")
             start = _start_bridge_runtime()
-            after = _wait_for_http_json(url, wait)
+            after = _wait_for_bridge_ready(client, wait)
         result["bridge"] = {"url": url, "before": before, "start": start, "after": after}
 
     degraded = False
