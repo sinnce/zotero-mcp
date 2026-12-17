@@ -186,8 +186,11 @@ def _stored_bytes(zot, key):
     return body
 
 
-class _LibraryBusy(Exception):
-    pass
+class LockBusy(Exception):
+    """Another process (or call) holds the exclusive lock for this identity."""
+
+
+_LibraryBusy = LockBusy
 
 
 def _lock_root() -> Path:
@@ -199,23 +202,17 @@ def _lock_root() -> Path:
 
 
 @contextmanager
-def _parent_lock(zot, parent):
-    """Serialize attachment writes for one parent in one library across processes.
+def exclusive_lock(identity: list[str]):
+    """Hold a non-blocking exclusive file lock named by ``identity`` across processes.
 
-    A concurrent writer for the same parent gets ``_LibraryBusy`` instead of
-    racing the inventory; a retry then finds and verifies the stored PDF.
+    Contention raises ``LockBusy`` on entry instead of waiting. Without
+    ``fcntl`` (non-POSIX) nothing is serialized.
     """
     try:
         import fcntl
-    except ImportError:  # Non-POSIX: the inventory and deterministic key still apply.
+    except ImportError:
         yield
         return
-    identity = [
-        str(getattr(zot, "endpoint", "")),
-        str(getattr(zot, "library_type", "")),
-        str(getattr(zot, "library_id", "")),
-        parent,
-    ]
     root = _lock_root()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     name = hashlib.sha256(json.dumps(identity).encode()).hexdigest() + ".lock"
@@ -225,10 +222,26 @@ def _parent_lock(zot, parent):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise _LibraryBusy() from None
+            raise LockBusy() from None
         yield
     finally:
         os.close(fd)  # closing the descriptor releases the lock
+
+
+def _parent_lock(zot, parent):
+    """Serialize attachment writes for one parent in one library across processes.
+
+    A concurrent writer for the same parent gets ``LockBusy`` instead of
+    racing the inventory; a retry then finds and verifies the stored PDF.
+    """
+    return exclusive_lock(
+        [
+            str(getattr(zot, "endpoint", "")),
+            str(getattr(zot, "library_type", "")),
+            str(getattr(zot, "library_id", "")),
+            parent,
+        ]
+    )
 
 
 def _attachment_error(result, code, message, *, recoverable=True):

@@ -49,7 +49,7 @@ def _replayed(tmp_path, ingest_meta, selected):
     return owner
 
 
-async def _replay(tmp_path, monkeypatch, ingest_meta, selected=SELECTED):
+async def _replay(tmp_path, monkeypatch, ingest_meta, selected=SELECTED, auto_ingest=True):
     owner = _replayed(tmp_path, ingest_meta, selected)
     bridge = MagicMock(spec_set=AsyncBridgeClient)
     bridge.configured = True
@@ -63,7 +63,9 @@ async def _replay(tmp_path, monkeypatch, ingest_meta, selected=SELECTED):
     monkeypatch.setattr(bridge_requests, "tool_job_identity", lambda *args: {"job_id": JOB})
     resolve = AsyncMock()
     monkeypatch.setattr(acquire_module, "resolve_access", resolve)
-    out = await acquire_paper("https://example.org/article", session_name="campus", auto_ingest=True, bridge_job_id=JOB)
+    out = await acquire_paper(
+        "https://example.org/article", session_name="campus", auto_ingest=auto_ingest, bridge_job_id=JOB
+    )
     resolve.assert_not_called()
     return out, ingest
 
@@ -113,7 +115,8 @@ async def test_replay_carries_persisted_resolver_and_license(tmp_path, monkeypat
 @pytest.mark.asyncio
 async def test_legacy_replay_without_selection_reports_null_identity(tmp_path, monkeypatch):
     out, _ = await _replay(tmp_path, monkeypatch, _meta("doi", "10.1234/x"), selected=None)
-    assert out["provenance"]["access_source"] == "institutional"
+    # The saved ingest metadata recorded an OA candidate; it is not relabeled institutional.
+    assert out["provenance"]["access_source"] == "oa"
     assert out["provenance"]["resolver_name"] is None
     assert out["provenance"]["license"] is None
 
@@ -191,3 +194,131 @@ def test_absent_provenance_fields_are_null_not_missing():
     assert set(out) == set(ProvenanceMetadata().to_dict())
     assert out["license"] is None and out["resolver_name"] == "unpaywall"
     json.dumps(out)
+
+
+@pytest.mark.asyncio
+async def test_legacy_replay_without_any_saved_access_method_is_null(tmp_path, monkeypatch):
+    # A legacy job bound without ingest has no saved candidate identity at all.
+    out, _ = await _replay(tmp_path, monkeypatch, None, selected=None, auto_ingest=False)
+    assert out["status"] == "complete"
+    assert out["provenance"]["access_source"] is None
+
+
+# --- P1-7: concurrent calls for one durable job ------------------------------------
+
+
+def _fresh_durable(tmp_path, monkeypatch, identifier_type="url", value="https://example.org/article"):
+    """A durable job with no admitted receipt yet: every call misses the replay first."""
+    import asyncio
+    import hashlib
+
+    owned = tmp_path / "owned.pdf"
+    owned.write_bytes(PDF)
+    done = BridgeDownloadResult(
+        "complete",
+        "ready",
+        file_path=str(owned),
+        sha256=hashlib.sha256(PDF).hexdigest(),
+        size_bytes=len(PDF),
+        content_type="application/pdf",
+    )
+    release = asyncio.Event()
+    started = asyncio.Event()
+    admitted = []
+
+    async def acquire(job, request):
+        started.set()
+        await release.wait()
+        admitted.append(job)
+        return done
+
+    async def resume_tool(identity, auto_ingest):
+        # After an admitted receipt, a later call replays it.
+        if admitted:
+            return done, "institutional", _meta(identifier_type, value), SELECTED
+        return None
+
+    owner = SimpleNamespace(store=MagicMock(), resume_tool=resume_tool, acquire=acquire)
+    location = AccessLocation(url=value, access_method="oa", resolver_name="unpaywall", license="cc-by")
+    resolution = AccessResolution(identifier_type, value, [location], location, {"title": "T"})
+    bridge = MagicMock(spec_set=AsyncBridgeClient)
+    bridge.configured = True
+    ingest = MagicMock(return_value=IngestResult(item_key="ITEM0001", attachment_status="stored"))
+    monkeypatch.setattr(acquire_module, "BridgeClient", lambda: bridge)
+    monkeypatch.setattr(acquire_module, "ingest_paper", ingest)
+    monkeypatch.setattr(acquire_module, "_get_write_client", lambda ctx: (MagicMock(), MagicMock()))
+    monkeypatch.setattr(acquire_module, "resolve_access", AsyncMock(return_value=resolution))
+    monkeypatch.setattr(
+        verified_bridge.VerifiedBridgeAcquisition, "from_environment", classmethod(lambda cls, b: owner)
+    )
+    monkeypatch.setattr(bridge_requests, "tool_job_identity", lambda *args: {"job_id": JOB})
+    monkeypatch.setattr(bridge_requests, "bind_candidates", MagicMock())
+    return ingest, release, started
+
+
+def _call(value="https://example.org/article"):
+    return acquire_paper(value, session_name="campus", auto_ingest=True, bridge_job_id=JOB)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_calls_for_one_job_ingest_at_most_once(tmp_path, monkeypatch):
+    """Reviewer repro: two same-job calls both miss resume_tool() before a receipt is admitted."""
+    import asyncio
+
+    ingest, release, started = _fresh_durable(tmp_path, monkeypatch)
+    first = asyncio.create_task(_call())
+    await started.wait()
+    try:
+        second = await asyncio.wait_for(_call(), 5)
+    finally:
+        release.set()
+    assert (second["status"], second["error_code"]) == ("failed", "BRIDGE_JOB_BUSY")
+    assert (await first)["status"] == "complete"
+    assert ingest.call_count == 1
+
+    # A later retry replays the admitted receipt; URL-only replay still refuses to ingest.
+    third = await _call()
+    assert third["zotero_ingest"]["error"]["code"] == "INGEST_REPLAY_UNRECONCILED"
+    assert ingest.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_job_lock_is_released_after_the_call(tmp_path, monkeypatch):
+    ingest, release, _ = _fresh_durable(tmp_path, monkeypatch, "doi", "10.1234/x")
+    release.set()
+    assert (await _call("10.1234/x"))["status"] == "complete"
+    assert (await _call("10.1234/x"))["status"] == "complete"  # replay, not BRIDGE_JOB_BUSY
+
+
+@pytest.mark.asyncio
+async def test_job_lock_is_held_across_processes(tmp_path, monkeypatch):
+    import asyncio
+    import subprocess
+    import sys
+    import textwrap
+
+    _fresh_durable(tmp_path, monkeypatch)
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent(
+                f"""
+                import sys, time
+                from zotero_mcp.acquisition.ingest import exclusive_lock
+                with exclusive_lock(["durable-bridge-job", {JOB!r}]):
+                    print("held", flush=True)
+                    time.sleep(30)
+                """
+            ),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        out = await asyncio.wait_for(_call(), 5)
+        assert out["error_code"] == "BRIDGE_JOB_BUSY"
+    finally:
+        holder.kill()
+        holder.wait()

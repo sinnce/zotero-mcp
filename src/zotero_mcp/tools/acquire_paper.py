@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import shutil
@@ -26,7 +27,7 @@ from zotero_mcp.acquisition.bridge_client import (
 )
 from zotero_mcp.acquisition.config import load_acquisition_config
 from zotero_mcp.acquisition.download import ArtifactDownloader
-from zotero_mcp.acquisition.ingest import ingest_paper
+from zotero_mcp.acquisition.ingest import LockBusy, exclusive_lock, ingest_paper
 from zotero_mcp.acquisition.pdf_validation import (
     INVALID_PDF,
     PDF_VALIDATION_LIMIT,
@@ -55,6 +56,8 @@ _EXPLICIT_PAYWALL_CODES = {"AUTH_REQUIRED", "HTML_LANDING", "ACCESS_DENIED", "DO
 _BRIDGE_AUTH_FAILURE_CODES = {"UNAUTHORIZED", BRIDGE_AUTH_INVALID}
 # A configured bridge needs a browser session to act for the caller.
 BRIDGE_SESSION_REQUIRED = "BRIDGE_SESSION_REQUIRED"
+# Another call holds the durable job; nothing was done by this call.
+BRIDGE_JOB_BUSY = "BRIDGE_JOB_BUSY"
 
 # Resolver identity for a bridge download that succeeded via the direct
 # doi.org browser route (not the resolved institutional candidate).
@@ -162,7 +165,14 @@ def _selected_candidate(config, location) -> dict:
 
 
 def _bridge_provenance(
-    config, location, session_name: str, role: str, fallback_reason: str | None, selected: dict | None = None
+    config,
+    location,
+    session_name: str,
+    role: str,
+    fallback_reason: str | None,
+    selected: dict | None = None,
+    *,
+    default_access: str | None = "institutional",
 ):
     """Provenance for a bridge download, taken only from the candidate that produced the file.
 
@@ -181,7 +191,7 @@ def _bridge_provenance(
         selected = _selected_candidate(config, location) if location is not None else {}
     proxy_provider = _proxy_provider(config, location)
     return ProvenanceMetadata(
-        access_source=selected.get("access_method") or "institutional",
+        access_source=selected.get("access_method") or default_access,
         resolver_name=selected.get("resolver_name"),
         proxy_provider=proxy_provider,
         fallback_reason=fallback_reason,
@@ -387,6 +397,22 @@ async def acquire_paper(
         return await acquire_verified_institutional(
             identifier, session_name, bridge_job_id, auto_ingest is True, config, BridgeClient()
         )
+    if bridge_job_id is None:
+        return await _acquire_paper(ctx, config, identifier, session_name, auto_ingest, None)
+    # One call at a time per durable job, from the replay check through ingest:
+    # concurrent calls must not both miss the replay and both ingest.
+    held = contextlib.ExitStack()
+    try:
+        held.enter_context(exclusive_lock(["durable-bridge-job", str(bridge_job_id)]))
+    except LockBusy:
+        return _bridge_failure(BRIDGE_JOB_BUSY, "Another call is running this durable job; retry after it finishes")
+    except OSError:
+        return _bridge_failure("CAPABILITY_UNAVAILABLE", "The durable job lock could not be acquired")
+    with held:
+        return await _acquire_paper(ctx, config, identifier, session_name, auto_ingest, bridge_job_id)
+
+
+async def _acquire_paper(ctx, config, identifier, session_name, auto_ingest, bridge_job_id) -> dict:
     effective_auto_ingest = config.auto_ingest if auto_ingest is None else auto_ingest
     bridge = None
     owner = None
@@ -422,8 +448,11 @@ async def acquire_paper(
                 return _bridge_download_failure(result)
             resolution = _ingest_resolution(metadata) if effective_auto_ingest else None
             message = _bridge_message(role, session_name)
-            # Jobs bound before "selected" was persisted replay without resolver or license.
-            provenance = _bridge_provenance(config, None, session_name, role, None, selected)
+            if selected is None:
+                # Jobs bound before "selected" was persisted: the saved ingest metadata
+                # still records the candidate's access method; resolver and license are unknown.
+                selected = {"access_method": (metadata or {}).get("access_method")}
+            provenance = _bridge_provenance(config, None, session_name, role, None, selected, default_access=None)
             if resolution is not None and resolution.identifier_type not in ("doi", "arxiv"):
                 out = await _owned_bridge_output(ctx, None, identifier, result, provenance, message, False)
                 if out["status"] == "complete":
