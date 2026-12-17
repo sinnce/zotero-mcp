@@ -1,8 +1,10 @@
 """download_paper_artifact MCP tool — thin wrapper around acquisition.download."""
 
 from __future__ import annotations
-from zotero_mcp._app import mcp
+
 from fastmcp import Context
+
+from zotero_mcp._app import mcp
 
 
 @mcp.tool()
@@ -15,11 +17,12 @@ async def download_paper_artifact(
 
     Returns a formatted string with file path, size, and validation status.
     """
-    from zotero_mcp.acquisition.download import ArtifactDownloader
-    from zotero_mcp.acquisition.config import load_acquisition_config
-    from zotero_mcp.acquisition.types import PipelineError
     import tempfile
     from pathlib import Path
+
+    from zotero_mcp.acquisition.config import load_acquisition_config
+    from zotero_mcp.acquisition.download import ArtifactDownloader
+    from zotero_mcp.acquisition.types import PipelineError
 
     config = load_acquisition_config()
     downloader = ArtifactDownloader(config)
@@ -41,7 +44,9 @@ async def download_paper_artifact(
 
     lines.append("")
     lines.append("[Paper Ingest Provenance - download step]")
-    lines.append("artifact_type: pdf")
+    for key, value in result.provenance.to_dict().items():
+        if value is not None:
+            lines.append(f"{key}: {value}")
     proxy_match = re.search(r"\.([^.]+\.edu|[^.]+\.ac\.[a-z]+)", url)
     if proxy_match:
         lines.append(f"proxy_provider: {proxy_match.group(0)}")

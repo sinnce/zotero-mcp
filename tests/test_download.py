@@ -1,9 +1,9 @@
-import pytest
-from pathlib import Path
-from pytest_httpx import HTTPXMock
 import httpx
-from zotero_mcp.acquisition.download import ArtifactDownloader
+import pytest
+from pytest_httpx import HTTPXMock
+
 from zotero_mcp.acquisition.config import AcquisitionConfig, DownloadConfig
+from zotero_mcp.acquisition.download import ArtifactDownloader
 from zotero_mcp.acquisition.types import ArtifactDownload, PipelineError
 
 VALID_PDF = (
@@ -36,6 +36,33 @@ class TestArtifactDownloader:
         result = await downloader.download("https://example.com/paper.pdf", dest_dir=tmp_path)
         assert isinstance(result, PipelineError)
         assert not (tmp_path / "paper.pdf").exists()
+
+    async def test_valid_html_download(self, downloader, httpx_mock: HTTPXMock, tmp_path):
+        html = b"<html><body>Authoritative source</body></html>"
+        httpx_mock.add_response(content=html, headers={"content-type": "text/html; charset=utf-8"})
+
+        result = await downloader.download(
+            "https://example.com/report",
+            expected_type="text/html",
+            dest_dir=tmp_path,
+        )
+
+        assert isinstance(result, ArtifactDownload)
+        assert result.file_path.name == "report.html"
+        assert result.file_path.read_bytes() == html
+        assert result.content_type == "text/html"
+        assert result.provenance.artifact_type == "html"
+
+    async def test_pdf_rejected_when_html_expected(self, downloader, httpx_mock: HTTPXMock, tmp_path):
+        httpx_mock.add_response(content=VALID_PDF, headers={"content-type": "application/pdf"})
+
+        result = await downloader.download(
+            "https://example.com/paper.pdf",
+            expected_type="text/html",
+            dest_dir=tmp_path,
+        )
+
+        assert isinstance(result, PipelineError)
 
     async def test_content_without_pdf_magic_bytes_rejected(self, downloader, httpx_mock: HTTPXMock, tmp_path):
         httpx_mock.add_response(
