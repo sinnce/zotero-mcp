@@ -1,5 +1,6 @@
 """Tests for v0.2.1 fixes: pagination, grandparent resolution,
 merge attachment dedup, linked-URL removal, and no-PDF messaging."""
+import asyncio
 
 from unittest.mock import MagicMock, patch
 
@@ -240,7 +241,7 @@ class TestMergeAttachmentDedup:
 
         from zotero_mcp.tools.write import merge_duplicates
 
-        result = merge_duplicates("KEEPER", ["DUP1"], confirm=True, ctx=dummy_ctx)
+        result = asyncio.run(merge_duplicates("KEEPER", ["DUP1"], confirm=True, ctx=dummy_ctx))
 
         # The duplicate attachment should NOT have been re-parented
         # update_item should not be called for the dup attachment
@@ -284,7 +285,7 @@ class TestMergeAttachmentDedup:
 
         from zotero_mcp.tools.write import merge_duplicates
 
-        result = merge_duplicates("KEEPER", ["DUP1"], confirm=True, ctx=dummy_ctx)
+        result = asyncio.run(merge_duplicates("KEEPER", ["DUP1"], confirm=True, ctx=dummy_ctx))
 
         # The different attachment SHOULD have been re-parented
         reparent_calls = [
@@ -326,7 +327,7 @@ class TestMergeAttachmentDedup:
 
         from zotero_mcp.tools.write import merge_duplicates
 
-        result = merge_duplicates("KEEPER", ["DUP1"], confirm=False, ctx=dummy_ctx)
+        result = asyncio.run(merge_duplicates("KEEPER", ["DUP1"], confirm=False, ctx=dummy_ctx))
 
         assert "duplicate attachment" in result.lower()
         assert "skipped" in result.lower() or "1" in result

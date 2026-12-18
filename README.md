@@ -98,7 +98,7 @@ Heavy ML/PDF dependencies are separated into optional extras so the base install
 | Extra | What it adds | Install command |
 |-------|-------------|-----------------|
 | `semantic` | Semantic search via ChromaDB, sentence-transformers, OpenAI/Gemini embeddings | `pip install "zotero-mcp-server[semantic]"` |
-| `pdf` | PDF outline extraction (PyMuPDF) and EPUB annotation support | `pip install "zotero-mcp-server[pdf]"` |
+| `pdf` | **Required for PDF acquisition** (`acquire_paper`, `download_paper_artifact`): structural validation of every acquired PDF. Also PDF outline extraction (PyMuPDF) and EPUB annotation support | `pip install "zotero-mcp-server[pdf]"` |
 | `docling-ocr` | Docling VLM OCR fallback for scanned/math-heavy academic PDFs via OpenAI-compatible vision APIs, with PyMuPDF PDF normalization | `pip install "zotero-mcp-server[docling-ocr]"` |
 | `scite` | [Scite](https://scite.ai) citation intelligence — tallies and retraction alerts (no account needed) | `pip install "zotero-mcp-server[scite]"` |
 | `all` | Everything above | `pip install "zotero-mcp-server[all]"` |
@@ -130,6 +130,12 @@ To enable Docling OCR fallback for `extract_paper_content`, set `OPENROUTER_API_
 ```
 
 If you only need basic library access (search, read, annotate, write), the default install with no extras is all you need.
+
+PDF acquisition needs the `pdf` extra. Every acquired PDF is parsed in a separate, time- and memory-limited process; every page and its content streams must load without repair or structural errors. Without PyMuPDF, acquisition fails closed with `PDF_VALIDATOR_UNAVAILABLE`; `ensure_zotero_runtime` reports this as `capabilities.pdf_validation: false`. PyMuPDF is AGPL-licensed, so it stays an optional extra:
+
+```bash
+uv tool install "zotero-mcp-server[pdf]"
+```
 
 #### Updating Your Installation
 
@@ -181,6 +187,15 @@ Bridge acquisition is fail-closed. `GET /bridge/health/ready` carries bearer aut
 
 On the v2 qualification branch, the opt-in verified mode returns a private PDF after matching the enrolled route, document DOI/title, byte count and SHA-256. The published main branch retains its existing acquisition default. The v2 producer and consumer need access to the same local transfer files. Running the producer on a Mac does not transfer those files to a separate Linux host. Zotero storage requires a separate explicit request and attachment readback. [Verified institutional acquisition](docs/verified-institutional.md)
 
+#### Local runtime recovery
+
+`ensure_zotero_runtime` only reports by default. With `start_if_down=true` it starts a local service only when its probed port refuses connections and the launch is shown to serve that exact endpoint:
+
+- Zotero: `xvfb-run` with the profile named by `ZOTERO_REAL_PROFILE`, whose `prefs.js` port (default 23119) must equal the probed port. Workstation helper scripts are never run.
+- Bridge: a `bridge-server` systemd user unit whose `Environment=` declares both `BRIDGE_HOST` and `BRIDGE_PORT` equal to the configured `BRIDGE_SERVER_URL` (no `EnvironmentFile=`); otherwise, when no unit exists, `bun run lib/bridge-server.ts` with those values set.
+
+Anything else returns `ENDPOINT_UNVERIFIED` with a `remedy`; start the service yourself in that case.
+
 #### Recover a local durable transfer
 
 For a paired local producer with durable transfer enabled, give `acquire_paper` a stable UUID in `bridge_job_id`. Reuse that UUID and the same acquisition arguments after a disconnect. Both processes must use the same policy and have access to the paired private stores. Configure the consumer before starting the tool.
@@ -221,6 +236,27 @@ zotero-mcp setup --semantic-config-only
 - **Auto on startup**: Update database every time the server starts
 - **Daily**: Update once per day automatically
 - **Every N days**: Set custom interval
+
+Text cleaning defaults to `false` at `semantic_search.extraction.clean_text` in the config file.
+Enable it **for a deliberate rebuild**, for example set it to `true` and run
+`zotero-mcp update-db --force-rebuild`. The opt-in `clean_v2` policy removes verified
+arXiv chrome lines, inline data-image tokens, rotated stamps containing an arXiv
+identifier, allowlisted HTML tags and script/style contents, and running headers
+that match a header pattern and occur at least three times. Ordinary prose,
+inequalities, code templates, single-character table cells, and body headings stay.
+Cleaning precedes the 8,000-character cap (trimmed afterward) and the model's token limit.
+Ordinary HTML entities are decoded once after stripping. Angle-bracket entities and
+nested entities remain encoded to preserve literal text and keep repeated cleaning stable.
+
+Routine updates skip existing record IDs, including API-mode updates and records with
+missing or older `clean_version`; changing the flag cannot migrate them. New records
+use the configured policy. An explicit force rebuild replaces existing records.
+With `false`, legacy document bytes are unchanged. Record metadata identifies the
+policy as `"clean_v2"` or `"legacy"`; older records may have no key.
+`build-index` resolves the same flag from its explicit config, cleans metadata-only
+text before freezing document hashes, and records the policy in the frozen ledger,
+record metadata, source identity, collection metadata, and manifest. Its frozen text
+policy schema is `zotero-mcp-metadata-text/2.0.0`.
 
 ### Using Semantic Search
 
@@ -577,6 +613,11 @@ The caller sends an explicit allowed-domain set on `POST /bridge/download`. `GET
 5. A request that the 2.0.0 server would refuse is rejected before it is sent, with the same code and in the same check order as the server: a JSON body over 16384 bytes gives `REQUEST_TOO_LARGE`; a body that cannot be sent as JSON (a lone UTF-16 surrogate, or a `NaN` or infinite number) gives `INVALID_JSON`; an unsupported contract version gives `LEGACY_DISABLED` or `UNSUPPORTED_CONTRACT_VERSION`; a schema violation (for example a `session_name` outside `[a-z0-9][a-z0-9._-]{0,127}`, or an explicit `allowed_domains` list that is empty or has more than 32 entries), a DOI with leading or trailing whitespace, or a malformed candidate URL, or one with user info or a fragment, gives `INVALID_REQUEST`; a candidate URL that is not `https` gives `URL_SCHEME_BLOCKED`; an IP-address or malformed host, a malformed or duplicate allowlist entry, or a host outside the allowlist gives `DOMAIN_BLOCKED`. An explicit list is never filtered or truncated. Hosts are converted with the same UTS #46 processing as the server's URL parser (non-transitional, with the Bidi and ContextJ rules, Unicode 15.1), so a percent-encoded non-ASCII host or an `xn--` label gets the server's answer: a valid one is matched against the allowlist in its `xn--` form, an invalid one is a malformed URL (`INVALID_REQUEST`). The checks that need the server's session registry, DNS or browser (`SESSION_UNKNOWN`, `ADDRESS_BLOCKED`, `DESTINATION_UNRESOLVED`, `CAPABILITY_UNAVAILABLE`) stay on the server, and their codes are passed through. A local refusal carries the envelope the server would return: `contract_version` `2.0.0`, and the caller's `request_id` when it is a valid UUID (`null` for `REQUEST_TOO_LARGE`, `INVALID_JSON` or an invalid `request_id`).
 6. The returned `file_path` is never the bridge's staged file but a private copy (mode `0600` in a new temp directory) whose bytes matched the bridge-declared SHA-256 and size; the caller owns and deletes it. With `auto_ingest=true`, that same copy is the file ingested into Zotero, and it stays in place after the call returns. A staged artifact that fails verification returns an `ARTIFACT_*` error code instead: `ARTIFACT_NOT_REGULAR` only for a symlink, FIFO, socket, device or directory, `ARTIFACT_REPLACED` when a different regular file was swapped in during verification, and `ARTIFACT_UNREADABLE` when a regular file cannot be opened or read.
 
+Use `check_bridge_health` as the user-facing diagnostic for the local bridge
+server. Direct bridge-download calls are intentionally kept behind
+`acquire_paper` so resolver policy, Zotero ingest, and provenance stay in one
+pipeline.
+
 For LibProxy, `acquire_paper` has one extra source-backed behavior: if the DOI resolved to a LibProxy URL and you provided `session_name`, it first tries direct browser navigation to `https://doi.org/{doi}` through the browser session. If that still lands on an explicit paywall, it retries through the proxied institutional URL; any other failure of the direct attempt is terminal.
 
 **Usage example:**
@@ -612,6 +653,7 @@ When the input to `resolve_paper_access` is a URL, the resolver first checks whe
 | Default base URL | `http://127.0.0.1:9870` |
 | Download endpoint | `POST /bridge/download` |
 | Health check | `GET /bridge/health/ready` (`/bridge/health` is an alias) |
+| MCP diagnostic tool | `check_bridge_health` |
 | Session identifier | `session_name` string (e.g. `"libproxy-snu"`) |
 | Caller auth env | `ZOTERO_BRIDGE_TOKEN`, `BRIDGE_AUTH_TOKEN` or `BRIDGE_TOKEN`, same value as the server's `BRIDGE_TOKEN` |
 | Caller allowlist env | `BRIDGE_ALLOWED_DOMAINS`, optional comma-separated normalized extra hosts |
@@ -703,6 +745,9 @@ cd /home/sinnce/zotero-mcp
 uv run pytest tests/ -q
 ```
 
+For offline text-query retrieval evaluation and scratch-copy safety, see
+[the evaluator guide](docs/retrieval-eval.md).
+
 ### Local setup notes and dependency discrepancies
 
 The commands above describe the baseline checkout, but the complete test suite imports
@@ -753,7 +798,7 @@ Recommended follow-up files for keeping the setup self-consistent:
 - **Semantic Scholar resolver** (`s2_enabled`): Queries the S2 Graph API for open-access PDFs after Unpaywall. Supports optional API key for higher rate limits.
 - **PMC OA resolver** (`pmc_enabled`): Two-step lookup via NCBI ID Converter then PMC OA API. Finds PDFs for PubMed Central open-access articles.
 - **VLM OCR fallback** (`ocr_fallback`): Uses marker-pdf with an OpenRouter-hosted vision model to extract text from scanned PDFs. Pure Python, no system binaries like Tesseract needed.
-- **Auto-ingest** (`auto_ingest`): When enabled, `acquire_paper` automatically ingests the downloaded paper into your Zotero library and returns the item key.
+- **Auto-ingest** (`auto_ingest`): When enabled, `acquire_paper` automatically ingests the downloaded paper into your Zotero library and returns the item key. Download and Zotero persistence are reported separately: `download_status` is the download outcome and `zotero_ingest.status` is `complete`, `partial` (item written, attachment not verified), `failed` or `skipped` (no title in the resolved metadata). The overall `status` is `complete` only when the ingest stored and verified the attachment; otherwise it is `partial` and `file_path` still points to the downloaded copy.
 - **Browser bridge**: `acquire_paper` accepts a `session_name` parameter to route institutional downloads through the deep-research bridge server (see "Institutional / Browser-Bridge Acquisition" above).
 
 ### Using this fork instead of the stable installed MCP
@@ -895,7 +940,7 @@ A 45-point live integration test plan is included at `docs/integration-test-plan
 
 ### Semantic Search Issues
 - **"Missing required environment variables" when running update-db**: Run `zotero-mcp setup` to configure your environment, or the CLI will automatically load settings from your MCP client config (e.g., Claude Desktop)
-- **ChromaDB / stale embedding model errors**: If you changed embedding models and see 404 errors (e.g., `text-embedding-004 is not found`), run `zotero-mcp update-db --force-rebuild` to recreate the collection with your current model. If that doesn't work, delete `~/.config/zotero-mcp/chroma_db/` and rebuild.
+- **Changing embedding models**: Stop writers and retain the existing index directory and its matching model configuration as a backup. Configure the new model, then build into a fresh directory. For example, in a POSIX shell, run `mkdir -m 700 "$HOME/chroma-new"` and, only if creation succeeds, `ZOTERO_MCP_CHROMA_DB_PATH="$HOME/chroma-new" zotero-mcp update-db`. Include `--fulltext` if the original index used full text. Verify the replacement with `db-status` and a semantic query using the same environment override before setting that path for the service. To roll back, restore the original model configuration and index path.
 - **Database update takes long**: By default, `update-db` is fast (metadata-only). For comprehensive indexing with full-text, use `--fulltext` flag. Use `--limit` parameter for testing: `zotero-mcp update-db --limit 100`
 - **Semantic search returns no results**: Ensure the database is initialized with `zotero-mcp update-db` and check status with `zotero-mcp db-status`
 - **Limited search quality**: For better semantic search results, use `zotero-mcp update-db --fulltext` to index full-text content (requires local Zotero setup)

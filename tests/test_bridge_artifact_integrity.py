@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from conftest import make_pdf
 
 from zotero_mcp.acquisition.async_bridge_client import AsyncBridgeClient
 from zotero_mcp.acquisition.bridge_client import (
@@ -28,7 +29,9 @@ from zotero_mcp.acquisition.config import AcquisitionConfig, InstitutionalConfig
 from zotero_mcp.acquisition.types import AccessLocation, AccessResolution, IngestResult
 from zotero_mcp.tools.acquire_paper import acquire_paper
 
-CONTENT = b"%PDF-1.7 bridge integrity fixture\n"
+CONTENT = make_pdf("bridge integrity fixture")
+# Same length, different bytes: substitution must fail on the hash, not the size.
+ATTACKER = b"%PDF-1.7 attacker-controlled bytes!" + b"!" * (len(CONTENT) - 35)
 READY_HEALTH = BridgeHealthResult(True, "http://127.0.0.1:9870", "ready", "Bridge is ready.")
 
 
@@ -301,6 +304,7 @@ def _institutional_resolution() -> AccessResolution:
     location = AccessLocation(
         url="https://publisher.example/paper.pdf",
         access_method="institutional",
+        resolver_name="institutional",
         requires_session=True,
     )
     return AccessResolution(
@@ -316,6 +320,7 @@ def _direct_resolution() -> AccessResolution:
     location = AccessLocation(
         url="https://libproxy.snu.ac.kr/link.n2s?url=https%3A%2F%2Fdoi.org%2F10.1000%2Fexample",
         access_method="institutional",
+        resolver_name="institutional",
         requires_session=True,
         session_kind="libproxy",
     )
@@ -352,7 +357,7 @@ async def _acquire(resolution, config, bridge_result, auto_ingest=True, ingest_s
         patch("zotero_mcp.tools.acquire_paper._get_write_client", return_value=(zot, zot)),
         patch(
             "zotero_mcp.tools.acquire_paper.ingest_paper",
-            return_value=IngestResult(item_key="INGESTED"),
+            return_value=IngestResult(item_key="INGESTED", attachment_status="stored"),
             side_effect=ingest_side_effect,
         ) as ingest,
     ):
@@ -375,7 +380,7 @@ async def test_acquire_ingests_verified_bridge_artifact(bridge_artifact, make_re
     def _ingest(**kwargs):
         ingested["path"] = kwargs["file_path"]
         ingested["bytes"] = kwargs["file_path"].read_bytes()
-        return IngestResult(item_key="INGESTED")
+        return IngestResult(item_key="INGESTED", attachment_status="stored")
 
     result, ingest, downloader_class, _ = await _acquire(
         make_resolution(), config, bridge_result, ingest_side_effect=_ingest
@@ -403,14 +408,14 @@ def _rewrite_in_place(path):
 def _replace_by_rename(path):
     replacement = f"{path}.evil"
     with open(replacement, "wb") as handle:
-        handle.write(b"%PDF-1.7 attacker-controlled bytes!\n")
+        handle.write(ATTACKER)
     os.replace(replacement, path)
 
 
 def _replace_by_symlink(path):
     decoy = f"{path}.decoy"
     with open(decoy, "wb") as handle:
-        handle.write(b"%PDF-1.7 attacker-controlled bytes!\n")
+        handle.write(ATTACKER)
     os.unlink(path)
     os.symlink(decoy, path)
 
@@ -437,7 +442,7 @@ async def test_acquire_ingests_verified_bytes_despite_post_verification_replacem
         replace(bridge_result.file_path)
         assert Path(bridge_result.file_path).read_bytes() != CONTENT
         ingested["bytes"] = kwargs["file_path"].read_bytes()
-        return IngestResult(item_key="INGESTED")
+        return IngestResult(item_key="INGESTED", attachment_status="stored")
 
     result, ingest, _, _ = await _acquire(make_resolution(), config, bridge_result, ingest_side_effect=_ingest)
 

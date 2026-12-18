@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from conftest import make_pdf
 
 from zotero_mcp.acquisition.bridge_client import BridgeDownloadResult, BridgeHealthResult
 from zotero_mcp.acquisition.config import AcquisitionConfig, InstitutionalConfig
@@ -12,10 +13,27 @@ from zotero_mcp.acquisition.types import (
     AccessResolution,
     ArtifactDownload,
     IngestResult,
+    PipelineError,
 )
 from zotero_mcp.tools.acquire_paper import acquire_paper
 
 READY_HEALTH = BridgeHealthResult(True, "http://127.0.0.1:9870", "ready", "Bridge is ready.")
+
+_SYNTHETIC_PDF = make_pdf("synthetic offline test artifact")
+_ARTIFACT_DIR: dict = {}
+
+
+@pytest.fixture(autouse=True)
+def _synthetic_artifact_dir(tmp_path):
+    _ARTIFACT_DIR["path"] = tmp_path
+    yield
+    _ARTIFACT_DIR.pop("path", None)
+
+
+def synthetic_file(name="paper.pdf", content=_SYNTHETIC_PDF) -> str:
+    path = _ARTIFACT_DIR["path"] / name
+    path.write_bytes(content)
+    return str(path)
 
 
 @pytest.fixture
@@ -31,6 +49,7 @@ def make_resolution(metadata=None, requires_session=False, identifier_type="doi"
         url="https://example.com/paper.pdf",
         access_method="oa",
         requires_session=requires_session,
+        resolver_name="unpaywall",
     )
     return AccessResolution(
         identifier_type=identifier_type,
@@ -41,11 +60,13 @@ def make_resolution(metadata=None, requires_session=False, identifier_type="doi"
     )
 
 
-def make_download_result(file_path="/tmp/paper.pdf"):
+def make_download_result(file_path=None):
+    if file_path is None:
+        file_path = synthetic_file()
     return ArtifactDownload(
         file_path=Path(file_path),
         content_type="application/pdf",
-        size_bytes=1000,
+        size_bytes=Path(file_path).stat().st_size,
     )
 
 
@@ -68,6 +89,15 @@ def make_mock_zotero(item_key="NEW_ITEM_KEY"):
         "failed": {},
     }
     zot.children.return_value = []
+    # Store uploaded bytes so the ingest's readback can verify the attachment.
+    uploaded: dict[str, bytes] = {}
+
+    def _upload(attachments, basedir):
+        for attachment in attachments:
+            uploaded[attachment["key"]] = (Path(basedir) / attachment["filename"]).read_bytes()
+
+    zot.upload_attachments.side_effect = _upload
+    zot.file.side_effect = lambda key: uploaded[key]
     return zot
 
 
@@ -83,7 +113,7 @@ class TestAcquireIngest:
         }
         resolution = make_resolution(metadata=metadata)
         download = make_download_result()
-        ingest_result = IngestResult(item_key="NEW_ITEM_KEY")
+        ingest_result = IngestResult(item_key="NEW_ITEM_KEY", attachment_status="stored")
         mock_zot = make_mock_zotero()
 
         with (
@@ -137,7 +167,12 @@ class TestAcquireIngest:
             mock_dl_cls.return_value.download = AsyncMock(return_value=download)
             result = await acquire_paper("10.1234/test", auto_ingest=True, ctx=mock_ctx)
 
-        assert result["status"] == "complete"
+        # The download succeeded but nothing reached Zotero, so the call is not a success.
+        assert result["status"] == "partial"
+        assert result["download_status"] == "complete"
+        assert result["zotero_ingest"]["status"] == "skipped"
+        assert result["zotero_ingest"]["error"]["code"] == "INGEST_METADATA_MISSING"
+        assert "zotero_item_key" not in result
         assert "file_path" in result
         assert "zotero_item_key" not in result
         mock_ingest.assert_not_called()
@@ -158,15 +193,15 @@ class TestAcquireIngest:
 
         assert result["status"] == "complete"
         assert "zotero_item_key" in result
-        mock_zot.create_items.assert_called_once()
-        template = mock_zot.create_items.call_args[0][0][0]
+        # The first write is the parent item; the second is its attachment.
+        template = mock_zot.create_items.call_args_list[0][0][0][0]
         assert "[Paper Ingest Provenance]" in template.get("extra", "")
 
     async def test_partial_metadata(self, mock_ctx):
         metadata = {"title": "Partial Metadata Paper"}
         resolution = make_resolution(metadata=metadata)
         download = make_download_result()
-        ingest_result = IngestResult(item_key="PARTIAL_KEY")
+        ingest_result = IngestResult(item_key="PARTIAL_KEY", attachment_status="stored")
         mock_zot = make_mock_zotero("PARTIAL_KEY")
 
         with (
@@ -207,7 +242,7 @@ class TestAcquireIngest:
     async def test_auto_ingest_inherits_config_when_omitted(self, mock_ctx):
         resolution = make_resolution(metadata={"title": "Config Enabled"})
         download = make_download_result()
-        ingest_result = IngestResult(item_key="CONFIG_KEY")
+        ingest_result = IngestResult(item_key="CONFIG_KEY", attachment_status="stored")
         mock_zot = make_mock_zotero("CONFIG_KEY")
 
         with (
@@ -404,7 +439,7 @@ async def test_auto_ingest_preserves_download_on_quota_failure(mock_ctx, tmp_pat
     resolution = make_resolution(metadata={"title": "An arXiv paper"}, identifier_type="arxiv")
     resolution.identifier_value = "2401.12345"
     path = tmp_path / "article.pdf"
-    path.write_bytes(b"%PDF-synthetic")
+    path.write_bytes(make_pdf("arxiv synthetic"))
     zot = make_mock_zotero()
     zot.upload_attachments.side_effect = RequestEntityTooLargeError()
 
@@ -416,7 +451,10 @@ async def test_auto_ingest_preserves_download_on_quota_failure(mock_ctx, tmp_pat
         downloader.return_value.download = AsyncMock(return_value=make_download_result(path))
         result = await acquire_paper("2401.12345", auto_ingest=True, ctx=mock_ctx)
 
-    assert result["status"] == "complete"
+    # Download and Zotero persistence are separate outcomes; a partial ingest is
+    # never reported as overall success.
+    assert result["status"] == "partial"
+    assert result["download_status"] == "complete"
     assert result["file_path"] == str(path)
     ingest = result["zotero_ingest"]
     assert ingest["status"] == "partial"
@@ -425,3 +463,32 @@ async def test_auto_ingest_preserves_download_on_quota_failure(mock_ctx, tmp_pat
     assert ingest["attachment_error"]["code"] == "ATTACHMENT_QUOTA_EXCEEDED"
     parent = zot.create_items.call_args_list[0].args[0][0]
     assert parent["extra"].startswith("arXiv: 2401.12345\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ingest_outcome", "ingest_status"),
+    [
+        (IngestResult(item_key="STORED01", attachment_status="stored"), "complete"),
+        (IngestResult(item_key="NOFILE01"), "partial"),
+        (
+            PipelineError(step="ingest", code="CREATE_ERROR", message="Could not confirm Zotero item creation."),
+            "failed",
+        ),
+    ],
+)
+async def test_overall_status_is_complete_only_when_ingest_stored_the_file(mock_ctx, ingest_outcome, ingest_status):
+    resolution = make_resolution(metadata={"title": "Separate outcomes"})
+    with (
+        patch("zotero_mcp.tools.acquire_paper.resolve_access", new=AsyncMock(return_value=resolution)),
+        patch("zotero_mcp.tools.acquire_paper.ArtifactDownloader") as downloader,
+        patch("zotero_mcp.tools.acquire_paper._get_write_client", return_value=(MagicMock(), MagicMock())),
+        patch("zotero_mcp.tools.acquire_paper.ingest_paper", return_value=ingest_outcome),
+    ):
+        downloader.return_value.download = AsyncMock(return_value=make_download_result())
+        result = await acquire_paper("10.1234/test", auto_ingest=True, ctx=mock_ctx)
+
+    assert result["download_status"] == "complete"
+    assert Path(result["file_path"]).is_file()
+    assert result["zotero_ingest"]["status"] == ingest_status
+    assert result["status"] == ("complete" if ingest_status == "complete" else "partial")

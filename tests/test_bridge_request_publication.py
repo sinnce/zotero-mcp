@@ -187,7 +187,7 @@ assert 'zotero_mcp.acquisition.verified_bridge' not in sys.modules
 tool.load_acquisition_config = AcquisitionConfig
 from zotero_mcp.acquisition.types import AccessLocation, AccessResolution
 from zotero_mcp.acquisition.bridge_client import BridgeDownloadResult, BridgeHealthResult
-loc = AccessLocation('https://fixture.example/p.pdf','institutional')
+loc = AccessLocation('https://fixture.example/p.pdf','institutional',resolver_name='institutional')
 tool.resolve_access = AsyncMock(return_value=AccessResolution('doi','10.5555/fixture',[loc],loc))
 bridge = Mock(configured=True, health=AsyncMock(return_value=BridgeHealthResult(True, '', 'ready', '')),
               download=AsyncMock(return_value=BridgeDownloadResult('failed','unchecked',error_code='NO_PDF')))

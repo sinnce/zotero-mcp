@@ -9,6 +9,37 @@ from zotero_mcp.acquisition.ingest import ingest_paper
 from zotero_mcp.acquisition.types import PipelineError, ProvenanceMetadata
 from zotero_mcp.tools._helpers import _get_write_client
 
+# Descriptive fields a caller may set directly.
+_CALLER_DESCRIPTIVE_FIELDS = frozenset({"artifact_type", "extraction_backend", "has_fulltext", "quality_signal"})
+# Authority claims only a trusted acquisition may establish; from a caller they
+# are recorded as labeled, unverified assertions.
+_CALLER_ASSERTED_FIELDS = frozenset(
+    {"access_source", "resolver_name", "proxy_provider", "fallback_reason", "license", "bridge_session"}
+)
+# sha256 and byte_count are always computed from the attached file, never taken from a caller.
+
+
+def _parse_caller_provenance(text: str | None) -> tuple[ProvenanceMetadata, dict[str, str]]:
+    prov = ProvenanceMetadata()
+    assertions: dict[str, str] = {}
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if ":" not in line or line.startswith("["):
+            continue
+        key, _, val = line.partition(":")
+        key, val = key.strip(), val.strip()
+        if not val:
+            continue
+        if key in _CALLER_DESCRIPTIVE_FIELDS:
+            if key == "has_fulltext":
+                if val.lower() in ("true", "false"):
+                    prov.has_fulltext = val.lower() == "true"
+            else:
+                setattr(prov, key, val)
+        elif key in _CALLER_ASSERTED_FIELDS:
+            assertions[key] = val
+    return prov, assertions
+
 
 @mcp.tool()
 def ingest_paper_to_zotero(
@@ -34,19 +65,7 @@ def ingest_paper_to_zotero(
     except Exception as e:
         return f"Error connecting to Zotero: {e}"
 
-    prov = ProvenanceMetadata()
-
-    if provenance:
-        for line in provenance.splitlines():
-            line = line.strip()
-            if ":" in line and not line.startswith("["):
-                key, _, val = line.partition(":")
-                key, val = key.strip(), val.strip()
-                if val and hasattr(prov, key):
-                    if val.lower() in ("true", "false"):
-                        setattr(prov, key, val.lower() == "true")
-                    else:
-                        setattr(prov, key, val)
+    prov, assertions = _parse_caller_provenance(provenance)
 
     result = ingest_paper(
         write_zot=write_zot,
@@ -60,6 +79,7 @@ def ingest_paper_to_zotero(
         abstract=abstract,
         file_path=Path(file_path) if file_path else None,
         provenance=prov,
+        caller_assertions=assertions,
     )
 
     if isinstance(result, PipelineError):

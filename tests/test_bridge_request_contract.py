@@ -355,6 +355,7 @@ def _session_resolution() -> AccessResolution:
     location = AccessLocation(
         url="https://publisher.example/paper.pdf",
         access_method="institutional",
+        resolver_name="institutional",
         requires_session=True,
     )
     return AccessResolution(

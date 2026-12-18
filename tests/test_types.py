@@ -1,19 +1,16 @@
 import json
-import pytest
-from pathlib import Path
+
 from zotero_mcp.acquisition.types import (
-    AccessResolution,
     AccessLocation,
-    ArtifactDownload,
+    AccessResolution,
     ExtractionResult,
-    IngestResult,
-    ProvenanceMetadata,
     PipelineError,
+    ProvenanceMetadata,
 )
 
 
 class TestProvenanceMetadata:
-    def test_has_exactly_10_fields(self):
+    def test_has_exactly_15_fields(self):
         import dataclasses
 
         fields = [f.name for f in dataclasses.fields(ProvenanceMetadata)]
@@ -28,6 +25,11 @@ class TestProvenanceMetadata:
             "has_fulltext",
             "quality_signal",
             "bridge_session",
+            "last_checked_at",
+            "updated_at",
+            "ttl_days",
+            "sha256",
+            "byte_count",
         }
         assert set(fields) == expected, f"Got fields: {fields}"
 
@@ -37,9 +39,19 @@ class TestProvenanceMetadata:
         assert p.has_fulltext is None
 
     def test_to_dict_serializable(self):
-        p = ProvenanceMetadata(access_source="unpaywall", resolver_name="Unpaywall OA", has_fulltext=True)
+        p = ProvenanceMetadata(
+            access_source="unpaywall",
+            resolver_name="Unpaywall OA",
+            has_fulltext=True,
+            last_checked_at="2026-05-28T00:00:00Z",
+            updated_at="2026-05-01T00:00:00Z",
+            ttl_days=30,
+        )
         d = p.to_dict()
         assert d["access_source"] == "unpaywall"
+        assert d["last_checked_at"] == "2026-05-28T00:00:00Z"
+        assert d["updated_at"] == "2026-05-01T00:00:00Z"
+        assert d["ttl_days"] == 30
         assert json.dumps(d)
 
 

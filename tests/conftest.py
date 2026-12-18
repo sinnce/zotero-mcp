@@ -7,6 +7,28 @@ import pytest
 
 from zotero_mcp.acquisition.bridge_client import BridgeDownloadResult
 
+_PDF_CACHE: dict = {}
+
+
+@pytest.fixture(autouse=True)
+def _ingest_lock_dir(tmp_path_factory, monkeypatch):
+    """Keep per-parent ingest locks out of the real user state directory."""
+    monkeypatch.setenv("ZOTERO_MCP_LOCK_DIR", str(tmp_path_factory.mktemp("ingest-locks")))
+
+
+def make_pdf(tag="synthetic", pages: int = 1) -> bytes:
+    """Deterministic, structurally valid synthetic PDF (acquisition validates real structure)."""
+    import pymupdf
+
+    key = (str(tag), pages)
+    if key not in _PDF_CACHE:
+        with pymupdf.open() as doc:
+            for i in range(pages):
+                doc.new_page().insert_text((72, 72), f"{tag} page {i + 1}")
+            doc.set_metadata({})
+            _PDF_CACHE[key] = doc.tobytes(no_new_id=True)
+    return _PDF_CACHE[key]
+
 
 class DummyContext:
     """No-op MCP context for unit tests."""
@@ -35,6 +57,10 @@ class FakeZotero:
         self._children = {}
         self.library_id = "12345"
         self.library_type = "user"
+
+    def default_headers(self):
+        # pyzotero's authenticated request headers; raw writes must reuse them.
+        return {"Zotero-API-Version": "3", "Zotero-API-Key": "fake-api-key"}
 
     def item(self, item_key):
         for it in self._items:
@@ -186,7 +212,9 @@ def bridge_artifact(tmp_path, monkeypatch):
     caller_tmp.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(caller_tmp))
 
-    def _make(name="paper.pdf", content=b"%PDF-1.7 staged bridge artifact\n"):
+    def _make(name="paper.pdf", content=None):
+        if content is None:
+            content = make_pdf("staged bridge artifact")
         path = tmp_path / name
         path.write_bytes(content)
         return BridgeDownloadResult(

@@ -35,7 +35,7 @@ _PMID = re.compile(r"^(?:PMID:?|pmid:?)(\d+)$", re.IGNORECASE)
 def normalize(raw: str | None) -> CanonicalId:
     """Parse raw input into a CanonicalId."""
     if not raw or not str(raw).strip():
-        raise NormalizationError(f"Cannot normalize empty input: {raw!r}")
+        raise NormalizationError("Cannot normalize empty input")
 
     s = str(raw).strip()
 
@@ -87,7 +87,8 @@ def normalize(raw: str | None) -> CanonicalId:
         return CanonicalId(type="url", value=s, raw_input=raw)
 
     raise NormalizationError(
-        f"Cannot parse {raw!r} as DOI, arXiv ID, PMID, or URL. "
+        # The input is never echoed: it can be a credential-bearing or signed URL.
+        "Cannot parse the identifier as DOI, arXiv ID, PMID, or URL. "
         "Expected formats: '10.xxx/yyy', 'https://doi.org/...', '2301.00001', 'PMID:12345678', 'https://...'"
     )
 

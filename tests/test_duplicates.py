@@ -1,4 +1,5 @@
 """Tests for Features 7-8: find_duplicates and merge_duplicates."""
+import asyncio
 
 import pytest
 
@@ -225,9 +226,9 @@ class TestMergeDuplicatesDryRun:
         monkeypatch.setattr("zotero_mcp.client.get_zotero_client", lambda: fake)
         monkeypatch.setattr("zotero_mcp.tools._helpers._get_write_client", lambda ctx: (fake, fake))
 
-        result = server.merge_duplicates(
+        result = asyncio.run(server.merge_duplicates(
             keeper_key="KEEP", duplicate_keys=["DUP1"], confirm=False, ctx=dummy_ctx
-        )
+        ))
 
         # Should mention it is a preview / dry-run
         assert "confirm" in result.lower() or "preview" in result.lower() or "dry" in result.lower()
@@ -250,9 +251,9 @@ class TestMergeDuplicatesDryRun:
         monkeypatch.setattr("zotero_mcp.client.get_zotero_client", lambda: fake)
         monkeypatch.setattr("zotero_mcp.tools._helpers._get_write_client", lambda ctx: (fake, fake))
 
-        server.merge_duplicates(
+        asyncio.run(server.merge_duplicates(
             keeper_key="KEEP", duplicate_keys=["DUP1", "DUP2"], confirm=False, ctx=dummy_ctx
-        )
+        ))
 
         assert fake.update_calls == []
         assert fake.addto_calls == []
@@ -294,9 +295,9 @@ class TestMergeDuplicatesConfirm:
         """All unique tags from duplicates are consolidated into keeper."""
         fake = self._setup_merge(monkeypatch)
 
-        result = server.merge_duplicates(
+        result = asyncio.run(server.merge_duplicates(
             keeper_key="KEEP", duplicate_keys=["DUP1", "DUP2"], confirm=True, ctx=dummy_ctx
-        )
+        ))
 
         # Find the keeper update that has tags
         keeper_updates = [u for u in fake.update_calls if u.get("key") == "KEEP"]
@@ -311,9 +312,9 @@ class TestMergeDuplicatesConfirm:
         """Child items (notes, attachments, annotations) get parentItem set to keeper."""
         fake = self._setup_merge(monkeypatch)
 
-        server.merge_duplicates(
+        asyncio.run(server.merge_duplicates(
             keeper_key="KEEP", duplicate_keys=["DUP1", "DUP2"], confirm=True, ctx=dummy_ctx
-        )
+        ))
 
         # Collect all child reparenting updates
         child_keys = {"NOTE1", "ATT1", "ANNOT1"}
@@ -333,9 +334,9 @@ class TestMergeDuplicatesConfirm:
         delete_calls = []
         fake.delete_item = lambda *a, **kw: delete_calls.append(a)
 
-        server.merge_duplicates(
+        asyncio.run(server.merge_duplicates(
             keeper_key="KEEP", duplicate_keys=["DUP1", "DUP2"], confirm=True, ctx=dummy_ctx
-        )
+        ))
 
         # delete_item should never be called
         assert delete_calls == []
@@ -350,9 +351,9 @@ class TestMergeDuplicatesConfirm:
         """Keeper is added to every collection the duplicates belonged to."""
         fake = self._setup_merge(monkeypatch)
 
-        server.merge_duplicates(
+        asyncio.run(server.merge_duplicates(
             keeper_key="KEEP", duplicate_keys=["DUP1", "DUP2"], confirm=True, ctx=dummy_ctx
-        )
+        ))
 
         # Keeper was already in COL_A, so addto_collection should be called for COL_B and COL_C
         added_colls = {call[0] for call in fake.addto_calls}
@@ -372,9 +373,9 @@ class TestMergeDuplicatesConfirm:
         monkeypatch.setattr("zotero_mcp.tools._helpers._get_write_client", lambda ctx: (fake, fake))
 
         # Pass keeper_key inside duplicate_keys too
-        result = server.merge_duplicates(
+        result = asyncio.run(server.merge_duplicates(
             keeper_key="KEEP", duplicate_keys=["KEEP", "DUP1"], confirm=True, ctx=dummy_ctx
-        )
+        ))
 
         # Keeper should NOT be trashed — check the direct PATCH calls
         import json
@@ -392,9 +393,9 @@ class TestMergeDuplicatesConfirm:
         monkeypatch.setattr("zotero_mcp.client.get_zotero_client", lambda: fake)
         monkeypatch.setattr("zotero_mcp.tools._helpers._get_write_client", lambda ctx: (fake, fake))
 
-        result = server.merge_duplicates(
+        result = asyncio.run(server.merge_duplicates(
             keeper_key="KEEP", duplicate_keys=[], confirm=True, ctx=dummy_ctx
-        )
+        ))
 
         assert "error" in result.lower() or "no duplicate" in result.lower()
         assert fake.update_calls == []
@@ -407,9 +408,9 @@ class TestMergeDuplicatesConfirm:
         monkeypatch.setattr("zotero_mcp.client.get_zotero_client", lambda: fake)
         monkeypatch.setattr("zotero_mcp.tools._helpers._get_write_client", lambda ctx: (fake, fake))
 
-        result = server.merge_duplicates(
+        result = asyncio.run(server.merge_duplicates(
             keeper_key="KEEP", duplicate_keys=["KEEP"], confirm=True, ctx=dummy_ctx
-        )
+        ))
 
         assert "no duplicate" in result.lower() or "empty" in result.lower() or "error" in result.lower()
         assert fake.update_calls == []
@@ -447,9 +448,9 @@ class TestMergeDuplicatesConfirm:
 
         fake.update_item = failing_update
 
-        result = server.merge_duplicates(
+        result = asyncio.run(server.merge_duplicates(
             keeper_key="KEEP", duplicate_keys=["DUP1"], confirm=True, ctx=dummy_ctx
-        )
+        ))
 
         # Should report the failure
         assert "fail" in result.lower() or "error" in result.lower() or "CHILD_FAIL" in result
@@ -477,9 +478,9 @@ class TestMergeDuplicatesConfirm:
 
         fake.item = tracking_item
 
-        server.merge_duplicates(
+        asyncio.run(server.merge_duplicates(
             keeper_key="KEEP", duplicate_keys=["DUP1"], confirm=True, ctx=dummy_ctx
-        )
+        ))
 
         # Keeper should be fetched multiple times: initial + after tag update + after collection add
         keeper_fetches = [k for k in fetch_log if k == "KEEP"]
@@ -499,9 +500,9 @@ class TestMergeDuplicatesConfirm:
         monkeypatch.setattr("zotero_mcp.tools._helpers._get_write_client", lambda ctx: (fake, fake))
 
         # Pass a single string instead of a list
-        result = server.merge_duplicates(
+        result = asyncio.run(server.merge_duplicates(
             keeper_key="KEEP", duplicate_keys="DUP1", confirm=True, ctx=dummy_ctx
-        )
+        ))
 
         # Should succeed — DUP1 trashed via direct PATCH
         assert any("DUP1" in c["url"] for c in fake.client.patch_calls)

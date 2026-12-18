@@ -25,6 +25,7 @@ from pyzotero import zotero
 
 from .chroma_client import ChromaClient, create_chroma_client
 from .client import get_zotero_client
+from .text_clean import CLEAN_VERSION, clean_source_text, finalize_embedded_text
 from .utils import format_creators, is_local_mode
 from .local_db import LocalZoteroReader, get_local_zotero_reader
 
@@ -77,7 +78,8 @@ class ZoteroSemanticSearch:
     def __init__(self,
                  chroma_client: ChromaClient | None = None,
                  config_path: str | None = None,
-                 db_path: str | None = None):
+                 db_path: str | None = None,
+                 zotero_client: Any | None = None):
         """
         Initialize semantic search.
 
@@ -85,18 +87,120 @@ class ZoteroSemanticSearch:
             chroma_client: Optional ChromaClient instance
             config_path: Path to configuration file
             db_path: Optional path to Zotero database (overrides config file)
+            zotero_client: Optional enrichment client; bypasses the live client factory
         """
         self.chroma_client = chroma_client or create_chroma_client(config_path)
-        self.zotero_client = get_zotero_client()
+        self.zotero_client = zotero_client if zotero_client is not None else get_zotero_client()
         self.config_path = config_path
         self.db_path = db_path  # CLI override for Zotero database path
 
         # Load update configuration
         self.update_config = self._load_update_config()
+        self.clean_text = self._load_clean_text_config()
 
         # Reranker (lazy-initialized on first search)
         self._reranker: CrossEncoderReranker | None = None
         self._reranker_config = self._load_reranker_config()
+        self._retrieval_config = self._load_retrieval_config()
+
+    def _load_retrieval_config(self) -> dict[str, Any]:
+        config = {"mode": "dense", "lexical_cache_size": 2, "collapse": False, "noise_policy": "keep", "weights": {"dense": 1.0, "lex": 0.5}}
+        if self.config_path and os.path.exists(self.config_path):
+            try:
+                with open(self.config_path) as stream:
+                    config.update(json.load(stream).get("semantic_search", {}).get("retrieval", {}))
+            except (OSError, ValueError, TypeError) as error:
+                logger.warning("Error loading retrieval config: %s", error)
+        return config
+
+    def _retrieval_search(self, query, limit, filters):
+        import time
+
+        from .retrieval import LexicalIndex, fuse, local_similarity, select_results, supports_filter
+
+        config = self._retrieval_config
+        hybrid = config.get("mode") == "hybrid"
+        fallback = hybrid and not supports_filter(filters)
+        hybrid = hybrid and not fallback
+        client = self.chroma_client
+        collection = client.collection
+        query_vector = client.embed_query(query)
+        count = collection.count()
+        if not count:
+            return dict(query=query, limit=limit, filters=filters, results=[], total_found=0)
+        reranker = self._get_reranker()
+        pool_limit = limit * max(1, self._reranker_config.get("candidate_multiplier", 3)) if reranker else limit
+        depth = min(max(100, pool_limit), count)
+        index = LexicalIndex.for_collection(collection, cache_size=config.get("lexical_cache_size", 2)) if hybrid else None
+        weights = config.get("weights", {})
+        started = time.perf_counter()
+        while True:
+            raw = client.search([query], n_results=depth, where=filters, query_embedder=lambda _: query_vector)
+            dense = [dict(item_key=key, similarity_score=1 - raw["distances"][0][i],
+                          matched_text=raw["documents"][0][i] or "", metadata=raw["metadatas"][0][i] or {})
+                     for i, key in enumerate(raw["ids"][0])]
+            candidates = dense
+            if hybrid:
+                lexical = index.search(query, depth, filters, config.get("title_weight", 3.0))
+                lexical_count = len(lexical)
+                dense_by_id = {r["item_key"]: r for r in dense}
+                missing = [r["item_key"] for r in lexical if r["item_key"] not in dense_by_id]
+                lookup = dict(ids=missing, include=["embeddings", "metadatas", "documents"])
+                if filters is not None:
+                    lookup["where"] = filters
+                stored = collection.get(**lookup) if missing else None
+                current = {}
+                configuration = getattr(collection, "configuration", None) or {}
+                space = (configuration.get("hnsw") or {}).get("space", (collection.metadata or {}).get("hnsw:space", "l2"))
+                if stored and stored.get("embeddings") is not None:
+                    for key, vector, metadata, document in zip(
+                        stored["ids"], stored["embeddings"], stored["metadatas"], stored["documents"], strict=True
+                    ):
+                        if vector is not None:
+                            current[key] = dict(item_key=key, metadata=metadata or {}, matched_text=document or "",
+                                                similarity_score=local_similarity(vector, query_vector, space))
+                # Dense hits carry current metadata. Lexical-only hits must survive
+                # the filtered lookup, including deletion interleavings.
+                lexical = [dict(r, **(dense_by_id.get(r["item_key"]) or current[r["item_key"]]))
+                           for r in lexical if r["item_key"] in dense_by_id or r["item_key"] in current]
+                candidates = fuse(dense, lexical, query, w_dense=weights.get("dense", 1.0),
+                                  w_lex=weights.get("lex", 0.5), k=config.get("k", 60),
+                                  gate=config.get("gate", False), gate_threshold=config.get("gate_threshold", 0.8),
+                                  gate_min_tokens=config.get("gate_min_tokens", 3))
+            selected = select_results(candidates, pool_limit, config.get("collapse", False), config.get("noise_policy", "keep"))
+            exhausted = len(dense) < depth and (not hybrid or lexical_count < depth)
+            if len(selected) >= pool_limit or depth >= count or exhausted:
+                break
+            depth = min(count, depth * 2)
+        if reranker and selected:
+            order = reranker.rerank(query, [r["matched_text"] for r in selected], top_k=len(selected))
+            selected = [selected[i] for i in order]
+            selected = select_results(selected, limit, config.get("collapse", False), config.get("noise_policy", "keep"))
+        nested = dict(ids=[[r["item_key"] for r in selected]],
+                      distances=[[1 - r["similarity_score"] for r in selected]],
+                      documents=[[r["matched_text"] for r in selected]], metadatas=[[r["metadata"] for r in selected]])
+        enriched = self._enrich_search_results(nested, query)
+        for result, candidate in zip(enriched, selected, strict=True):
+            for field in ("ranking_score", "ranking_method", "aliases"):
+                if field in candidate:
+                    result[field] = candidate[field]
+        diagnostics = {"lexical_filter_fallback": fallback, "candidate_depth": depth,
+                       "query_seconds": time.perf_counter() - started}
+        if index:
+            diagnostics.update(lexical_build_seconds=index.build_seconds, lexical_fingerprint_seconds=index.fingerprint_seconds,
+                               lexical_search_seconds=index.last_search_seconds)
+        return dict(query=query, limit=limit, filters=filters, results=enriched, total_found=len(enriched), retrieval=diagnostics)
+
+    def _load_clean_text_config(self) -> bool:
+        """Load the ingestion-only cleaning flag; never invalidate existing records."""
+        if self.config_path and os.path.exists(self.config_path):
+            try:
+                with open(self.config_path) as f:
+                    config = json.load(f)
+                return config.get("semantic_search", {}).get("extraction", {}).get("clean_text", False) is True
+            except Exception as e:
+                logger.warning(f"Error loading text cleaning config: {e}")
+        return False
 
     def _load_reranker_config(self) -> dict[str, Any]:
         """Load reranker configuration from file or use defaults."""
@@ -189,6 +293,14 @@ class ZoteroSemanticSearch:
 
         # Format creators as text
         creators = data.get("creators", [])
+        if self.clean_text:
+            creators = [
+                clean_source_text(creator) if isinstance(creator, str) else {
+                    key: clean_source_text(value) if key in {"firstName", "lastName", "name"} else value
+                    for key, value in creator.items()
+                }
+                for creator in creators
+            ]
         creators_text = format_creators(creators)
 
         # Additional searchable content
@@ -200,17 +312,27 @@ class ZoteroSemanticSearch:
 
         # Tags
         if tags := data.get("tags"):
-            tag_text = " ".join([tag.get("tag", "") for tag in tags])
-            extra_fields.append(tag_text)
+            if self.clean_text:
+                extra_fields.extend(tag.get("tag", "") for tag in tags)
+            else:
+                tag_text = " ".join([tag.get("tag", "") for tag in tags])
+                extra_fields.append(tag_text)
 
         # Note content (if available)
         if note := data.get("note"):
-            # Clean HTML from notes
-            import re
-            note_text = re.sub(r'<[^>]+>', '', note)
-            extra_fields.append(note_text)
+            if self.clean_text:
+                extra_fields.append(note)
+            else:
+                # Preserve the legacy note bytes when cleaning is disabled.
+                import re
+                note_text = re.sub(r'<[^>]+>', '', note)
+                extra_fields.append(note_text)
 
         # Combine all text fields
+        if self.clean_text:
+            # Preserve field boundaries for HTML pairing, including individual tags.
+            title, abstract = clean_source_text(title), clean_source_text(abstract)
+            extra_fields = [clean_source_text(field) for field in extra_fields]
         text_parts = [title, creators_text, abstract] + extra_fields
         return " ".join(filter(None, text_parts))
 
@@ -264,6 +386,7 @@ class ZoteroSemanticSearch:
                 break
         metadata["citation_key"] = citation_key
 
+        metadata["clean_version"] = CLEAN_VERSION if self.clean_text else "legacy"
         return metadata
 
     def should_update_database(self) -> bool:
@@ -809,7 +932,7 @@ class ZoteroSemanticSearch:
             # (25 × 8000 max tokens = 200k, well within the limit)
             batch_size = 25
             seen_items = 0
-            _failed_docs = []  # Collect failures for end-of-run retry
+            self._failed_docs = []  # Collect failures for end-of-run retry
             for i in range(0, len(all_items), batch_size):
                 batch = all_items[i:i + batch_size]
 
@@ -837,10 +960,10 @@ class ZoteroSemanticSearch:
                 logger.info(f"Processed {seen_items}/{total} items (added: {stats['added_items']}, skipped: {stats['skipped_items']})")
 
             # Retry any documents that failed during the main run
-            if _failed_docs:
+            if self._failed_docs:
                 try:
                     sys.stderr.write(f"\r{' ' * 120}\r")
-                    sys.stderr.write(f"\n  Retrying {len(_failed_docs)} failed items...\n")
+                    sys.stderr.write(f"\n  Retrying {len(self._failed_docs)} failed items...\n")
                 except Exception:
                     pass
 
@@ -849,7 +972,7 @@ class ZoteroSemanticSearch:
 
                 retry_ok = 0
                 retry_fail = 0
-                for doc, meta, doc_id in _failed_docs:
+                for doc, meta, doc_id in self._failed_docs:
                     try:
                         self.chroma_client.upsert_documents([doc], [meta], [doc_id])
                         retry_ok += 1
@@ -901,10 +1024,20 @@ class ZoteroSemanticSearch:
         metadatas = []
         ids = []
 
+        # API mode fetches existing items too. Routine updates must not migrate
+        # their text policy (including missing/older clean_version metadata).
+        # A deliberate force rebuild is the only path that replaces existing IDs.
+        existing_ids = set() if force_rebuild else self.chroma_client.get_existing_ids(
+            [item.get("key", "") for item in items if item.get("key")]
+        )
+
         for item in items:
             try:
                 item_key = item.get("key", "")
                 if not item_key:
+                    stats["skipped"] += 1
+                    continue
+                if item_key in existing_ids:
                     stats["skipped"] += 1
                     continue
 
@@ -912,10 +1045,16 @@ class ZoteroSemanticSearch:
                 # Always include structured fields; append fulltext when available
                 fulltext = item.get("data", {}).get("fulltext", "")
                 structured_text = self._create_document_text(item)
+                if self.clean_text:
+                    fulltext = clean_source_text(fulltext)
                 if fulltext.strip():
                     doc_text = (structured_text + "\n\n" + fulltext) if structured_text.strip() else fulltext
                 else:
                     doc_text = structured_text
+                # Fields are already cleaned independently. Never parse their join
+                # as HTML: literal opening/closing tags can belong to different fields.
+                if self.clean_text:
+                    doc_text = finalize_embedded_text(doc_text)
                 metadata = self._create_metadata(item)
 
                 if not doc_text.strip():
@@ -937,10 +1076,6 @@ class ZoteroSemanticSearch:
 
         # Add documents to ChromaDB if any
         if documents:
-            existing_ids = set()
-            if not force_rebuild:
-                existing_ids = self.chroma_client.get_existing_ids(ids)
-
             try:
                 self.chroma_client.upsert_documents(documents, metadatas, ids)
                 for doc_id in ids:
@@ -955,7 +1090,7 @@ class ZoteroSemanticSearch:
                 # and retrying after all batches are done is more effective.
                 logger.warning(f"Batch upsert failed ({e}), saving for retry")
                 for j in range(len(documents)):
-                    _failed_docs.append((documents[j], metadatas[j], ids[j]))
+                    self._failed_docs.append((documents[j], metadatas[j], ids[j]))
 
         return stats
 
@@ -975,6 +1110,11 @@ class ZoteroSemanticSearch:
             Search results with Zotero item details
         """
         try:
+            config = self._retrieval_config
+            if config.get("mode") not in {"dense", "hybrid"}:
+                raise ValueError("retrieval mode must be dense or hybrid")
+            if config.get("mode") == "hybrid" or config.get("collapse") or config.get("noise_policy", "keep") != "keep":
+                return self._retrieval_search(query, limit, filters)
             # Over-fetch candidates when re-ranking is enabled
             reranker = self._get_reranker()
             fetch_limit = limit

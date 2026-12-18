@@ -910,6 +910,34 @@ def find_duplicates(
         return f"Error finding duplicates: {e}"
 
 
+class _MergeNotices:
+    """Collects merge notices in the worker thread; the async tool delivers them through ctx."""
+
+    def __init__(self):
+        self.messages: list[tuple[str, str]] = []
+
+    def info(self, message):
+        self.messages.append(("info", message))
+
+    def warning(self, message):
+        self.messages.append(("warning", message))
+
+    def error(self, message):
+        self.messages.append(("error", message))
+
+
+async def _deliver(ctx, notices: _MergeNotices) -> None:
+    # Notices are best-effort: a delivery failure must never replace the merge result
+    # after items were already trashed.
+    for level, message in notices.messages:
+        try:
+            sent = getattr(ctx, level)(message)
+            if hasattr(sent, "__await__"):
+                await sent
+        except Exception:
+            continue
+
+
 @mcp.tool(
     name="zotero_merge_duplicates",
     description=(
@@ -918,35 +946,67 @@ def find_duplicates(
         "Dry-run by default — call with confirm=True to execute."
     )
 )
-def merge_duplicates(
+async def merge_duplicates(
     keeper_key: str,
     duplicate_keys: list[str] | str,
     confirm: bool = False,
     *,
     ctx: Context
 ) -> str:
+    import asyncio
+
+    notices = _MergeNotices()
     try:
-        read_zot, write_zot = _helpers._get_write_client(ctx)
+        return await asyncio.to_thread(_merge_duplicates, keeper_key, duplicate_keys, confirm, ctx, notices)
+    finally:
+        await _deliver(ctx, notices)
+
+
+def _canonical_key(key) -> str:
+    # Zotero item keys are case-insensitive identifiers (Pyzotero uppercases them).
+    return key.strip().upper() if isinstance(key, str) else ""
+
+
+def _fetched_key(item) -> str:
+    if not isinstance(item, dict):
+        return ""
+    return _canonical_key(item.get("key") or (item.get("data") or {}).get("key"))
+
+
+def _merge_duplicates(keeper_key, duplicate_keys, confirm, client_ctx, ctx) -> str:
+    try:
+        read_zot, write_zot = _helpers._get_write_client(client_ctx)
     except ValueError as e:
         return str(e)
 
     try:
-        dup_keys = _helpers._normalize_str_list_input(duplicate_keys, "duplicate_keys")
-
-        # Safety: remove keeper from duplicates
+        keeper_key = _canonical_key(keeper_key)
+        if not keeper_key:
+            return "Input error: keeper_key is required."
+        # Canonicalize and de-duplicate; every occurrence of the keeper is removed.
+        dup_keys = []
+        for key in _helpers._normalize_str_list_input(duplicate_keys, "duplicate_keys"):
+            key = _canonical_key(key)
+            if key and key not in dup_keys:
+                dup_keys.append(key)
         if keeper_key in dup_keys:
-            dup_keys.remove(keeper_key)
-            ctx.warn(f"Keeper key '{keeper_key}' was in duplicate list — removed.")
+            dup_keys = [key for key in dup_keys if key != keeper_key]
+            ctx.warning(f"Keeper key '{keeper_key}' was in duplicate list — removed.")
 
         if not dup_keys:
             return "Error: No duplicate keys to merge (after removing keeper if present)."
 
         # Fetch all items and children
         keeper = write_zot.item(keeper_key)
+        # The keeper's identity is what the API returns for it, compared canonically.
+        if _fetched_key(keeper) != keeper_key:
+            return "Error: The keeper item could not be identified; nothing was changed."
         keeper_children = write_zot.children(keeper_key)
         duplicates = []
         for dk in dup_keys:
             dup_item = write_zot.item(dk)
+            if _fetched_key(dup_item) != dk or _fetched_key(dup_item) == keeper_key:
+                return f"Error: Duplicate {dk} resolves to the keeper or another item; nothing was changed."
             dup_children = write_zot.children(dk)
             duplicates.append({"item": dup_item, "children": dup_children})
 
@@ -1028,10 +1088,12 @@ def merge_duplicates(
             keeper = write_zot.item(keeper_key)  # re-fetch for version
 
         # Step 4: Consolidate collections
+        failed_collections = []
         for coll_key in new_collections:
             resp = write_zot.addto_collection(coll_key, keeper)
             if not _helpers._handle_write_response(resp, ctx):
-                ctx.warn(f"Failed to add keeper to collection {coll_key}")
+                failed_collections.append(coll_key)
+                ctx.warning(f"Failed to add keeper to collection {coll_key}")
             keeper = write_zot.item(keeper_key)  # re-fetch for version
 
         # Step 5: Re-parent children (skip duplicate attachments)
@@ -1076,17 +1138,28 @@ def merge_duplicates(
         # destroys items. We send a direct PATCH with {"deleted": 1} which moves
         # items to Zotero's Trash — recoverable by the user.
         trashed = []
+        not_trashed = []
         for dup in duplicates:
-            dup_key = dup["item"]["key"]
+            dup_key = _fetched_key(dup["item"])
+            # Independent guard right before the destructive call: never trash the keeper.
+            if dup_key not in dup_keys or dup_key == keeper_key:
+                not_trashed.append(f"{dup_key} (refused: not a requested duplicate)")
+                continue
             try:
                 dup_item = write_zot.item(dup_key)
+                if _fetched_key(dup_item) != dup_key or _fetched_key(dup_item) == keeper_key:
+                    not_trashed.append(f"{dup_key} (refused: identity changed)")
+                    continue
                 version = dup_item["version"]
                 from pyzotero.zotero import build_url
                 url = build_url(
                     write_zot.endpoint,
                     f"/{write_zot.library_type}/{write_zot.library_id}/items/{dup_key}",
                 )
-                headers = {"If-Unmodified-Since-Version": str(version)}
+                # Pyzotero's own authentication headers, plus the version precondition.
+                headers = dict(write_zot.default_headers())
+                headers["If-Unmodified-Since-Version"] = str(version)
+                headers["Content-Type"] = "application/json"
                 resp = write_zot.client.patch(
                     url=url,
                     headers=headers,
@@ -1095,19 +1168,30 @@ def merge_duplicates(
                 if resp.status_code in (200, 204):
                     trashed.append(dup_key)
                 else:
-                    ctx.warn(f"Failed to trash {dup_key}: HTTP {resp.status_code}")
+                    not_trashed.append(f"{dup_key} (HTTP {resp.status_code})")
+                    ctx.warning(f"Failed to trash {dup_key}: HTTP {resp.status_code}")
             except Exception as e:
-                ctx.warn(f"Failed to trash {dup_key}: {e}")
+                not_trashed.append(f"{dup_key} ({type(e).__name__})")
+                ctx.warning(f"Failed to trash {dup_key}: {type(e).__name__}")
 
         skip_info = f" ({len(skipped_dupes)} duplicate attachments skipped)" if skipped_dupes else ""
-        return (
-            f"Merge complete.\n\n"
+        summary = (
             f"- Tags merged: {len(new_tags)} new\n"
-            f"- Collections added: {len(new_collections)} new\n"
+            f"- Collections added: {len(new_collections) - len(failed_collections)} new\n"
             f"- Children re-parented: {len(moved)}{skip_info}\n"
-            f"- Duplicates trashed: {', '.join(f'`{k}`' for k in trashed)}\n\n"
-            "Trashed items can be restored from Zotero's Trash."
+            f"- Duplicates trashed: {', '.join(f'`{k}`' for k in trashed) or 'none'}\n"
         )
+        if not_trashed or failed_collections:
+            problems = []
+            if not_trashed:
+                problems.append(f"- NOT trashed: {not_trashed}")
+            if failed_collections:
+                problems.append(f"- Collections NOT added: {failed_collections}")
+            return (
+                "Merge partially completed.\n\n" + summary + "\n".join(problems) + "\n\n"
+                "Fix the failures and retry; trashed items can be restored from Zotero's Trash."
+            )
+        return "Merge complete.\n\n" + summary + "\nTrashed items can be restored from Zotero's Trash."
 
     except ValueError as e:
         return f"Input error: {e}"

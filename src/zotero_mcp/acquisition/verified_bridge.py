@@ -34,7 +34,7 @@ class VerifiedBridgeAcquisition:
 
     async def resume_tool(
         self, identity: dict, auto_ingest: bool
-    ) -> tuple[BridgeDownloadResult, str, dict | None] | None:
+    ) -> tuple[BridgeDownloadResult, str, dict | None, dict | None] | None:
         job = await asyncio.to_thread(acquisition_binding, self.store, identity["job_id"], identity)
         if job is None:
             return None
@@ -50,7 +50,7 @@ class VerifiedBridgeAcquisition:
         if len(owned) != 1:
             raise BridgeOwnershipError("STORAGE_FAILURE")
         role, receipt = owned[0]
-        return await self._acknowledge(receipt), role, job["ingest"]
+        return await self._acknowledge(receipt), role, job["ingest"], job.get("selected")
 
     async def acquire(self, job_id: str, request: BridgeDownloadRequest) -> BridgeDownloadResult:
         try:

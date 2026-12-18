@@ -16,6 +16,13 @@ class ProvenanceMetadata:
     has_fulltext: bool | None = None
     quality_signal: str | None = None
     bridge_session: str | None = None
+    last_checked_at: str | None = None
+    updated_at: str | None = None
+    ttl_days: int | None = None
+    # Additive owner-computed artifact binding (PKB37 N1). Appended to keep
+    # positional compatibility; ``None`` means "not established".
+    sha256: str | None = None
+    byte_count: int | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -29,6 +36,11 @@ class ProvenanceMetadata:
             "has_fulltext": self.has_fulltext,
             "quality_signal": self.quality_signal,
             "bridge_session": self.bridge_session,
+            "last_checked_at": self.last_checked_at,
+            "updated_at": self.updated_at,
+            "ttl_days": self.ttl_days,
+            "sha256": self.sha256,
+            "byte_count": self.byte_count,
         }
 
 
@@ -40,6 +52,9 @@ class AccessLocation:
     version: str | None = None
     requires_session: bool = False
     session_kind: str | None = None
+    # Identity of the resolver that actually produced this location. Appended
+    # last to preserve positional compatibility; stamped by orchestration.
+    resolver_name: str | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -49,6 +64,7 @@ class AccessLocation:
             "version": self.version,
             "requires_session": self.requires_session,
             "session_kind": self.session_kind,
+            "resolver_name": self.resolver_name,
         }
 
 

@@ -57,6 +57,10 @@ from zotero_mcp.tools._helpers import (  # noqa: F401
 )
 
 # -- Re-export tool functions (used by tests as server.func_name) -----------
+from zotero_mcp.tools.bridge import (  # noqa: F401
+    check_bridge_health,
+    ensure_zotero_runtime,
+)
 from zotero_mcp.tools.search import (  # noqa: F401
     search_items,
     search_by_tag,

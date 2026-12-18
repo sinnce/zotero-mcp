@@ -245,12 +245,21 @@ def acquisition_binding(
         with store.requests_directory() as directory, _record(directory, name, candidate, 65536) as current:
             if current is None:
                 return None
-            if set(current) != set(expected) | {"candidates", "ingest"}:
+            base = set(expected) | {"candidates", "ingest"}
+            # "selected" (the chosen candidate's access method, resolver and
+            # license) is optional so records written before it still replay.
+            if set(current) not in (base, base | {"selected"}):
                 raise BridgeOwnershipError("STORAGE_FAILURE")
             if any(current[k] != v or type(current[k]) is not type(v) for k, v in expected.items()):
                 raise BridgeOwnershipError("INVALID_REQUEST")
             if proposed is not None and current["candidates"] != proposed["candidates"]:
                 raise BridgeOwnershipError("INVALID_REQUEST")
+            selected = current.get("selected")
+            if "selected" in current and not _valid_selected(selected):
+                raise BridgeOwnershipError("STORAGE_FAILURE")
+            if proposed is not None and "selected" in current and "selected" in proposed:
+                if proposed["selected"] != selected:
+                    raise BridgeOwnershipError("INVALID_REQUEST")
             ingest = current["ingest"]
             if ingest is not None and (
                 not isinstance(ingest, dict)
@@ -302,6 +311,17 @@ def acquisition_binding(
         raise BridgeOwnershipError("STORAGE_FAILURE") from exc
 
 
+_SELECTED_KEYS = frozenset({"access_method", "resolver_name", "license"})
+
+
+def _valid_selected(selected) -> bool:
+    return (
+        isinstance(selected, dict)
+        and set(selected) == _SELECTED_KEYS
+        and all(value is None or (isinstance(value, str) and 0 < len(value) <= 200) for value in selected.values())
+    )
+
+
 def tool_job_identity(
     store: BridgeOwnershipStore,
     job_id: str,
@@ -322,13 +342,20 @@ def tool_job_identity(
     }
 
 
-def bind_candidates(store: BridgeOwnershipStore, expected: dict, candidates: list, ingest: dict | None) -> dict:
+def bind_candidates(
+    store: BridgeOwnershipStore, expected: dict, candidates: list, ingest: dict | None, selected: dict | None = None
+) -> dict:
     refs = []
     for request, candidate_job, role, _ in candidates:
         pinned = load_or_create_request(store, candidate_job, request)
         assert pinned is not None
         record, _ = _request_record(candidate_job, store.profile_id, pinned)
         refs.append({k: record[k] for k in ("job_id", "request_id", "request_sha256")} | {"role": role})
-    result = acquisition_binding(store, expected["job_id"], expected, {"candidates": refs, "ingest": ingest})
+    proposed = {"candidates": refs, "ingest": ingest}
+    if selected is not None:
+        if not _valid_selected(selected):
+            raise BridgeOwnershipError("INVALID_REQUEST")
+        proposed["selected"] = selected
+    result = acquisition_binding(store, expected["job_id"], expected, proposed)
     assert result is not None
     return result

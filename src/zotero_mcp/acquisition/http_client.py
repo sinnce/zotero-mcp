@@ -8,6 +8,7 @@ import httpx
 logger = logging.getLogger(__name__)
 
 _RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+PARTIAL_CONTENT_MESSAGE = "Unexpected partial content response"
 
 
 @dataclass
@@ -68,6 +69,15 @@ async def fetch_with_retry(
                         redirect_chain=redirect_chain,
                     )
 
+                # A partial response is never the whole artifact; no range was requested.
+                if response.status_code == 206 or "content-range" in response.headers:
+                    return HttpResult(
+                        success=False,
+                        status_code=response.status_code,
+                        error_message=PARTIAL_CONTENT_MESSAGE,
+                        redirect_chain=redirect_chain,
+                    )
+
                 content = response.content
                 content_type = response.headers.get("content-type", "")
 
@@ -79,11 +89,12 @@ async def fetch_with_retry(
                     redirect_chain=redirect_chain,
                 )
 
-        except httpx.TimeoutException as e:
-            last_error = f"Timeout: {e}"
+        except httpx.TimeoutException:
+            # Exception text can carry the full (signed) URL; report the class only.
+            last_error = "Timeout"
             logger.debug("Request timed out (attempt %d/%d): %s", attempt + 1, max_retries, url)
         except Exception as e:
-            last_error = str(e)
+            last_error = type(e).__name__
             logger.debug("Request failed (attempt %d/%d): %s — %s", attempt + 1, max_retries, url, e)
 
     return HttpResult(

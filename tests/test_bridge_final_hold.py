@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
+from conftest import make_pdf
 
 from zotero_mcp.acquisition.async_bridge_client import AsyncBridgeClient
 from zotero_mcp.acquisition.bridge_client import (
@@ -27,7 +28,9 @@ from zotero_mcp.tools.acquire_paper import acquire_paper
 
 TOKEN = "test-token-that-is-long-enough-for-the-v2-contract"
 REQUEST_ID = "11111111-1111-4111-8111-111111111111"
-CONTENT = b"%PDF-1.7 final hold fixture\n"
+CONTENT = make_pdf("final hold fixture")
+# Same length, different bytes: substitution must fail on the hash, not the size.
+ATTACKER = b"%PDF-1.7 attacker-controlled bytes!" + b"!" * (len(CONTENT) - 35)
 READY_HEALTH = BridgeHealthResult(True, "http://127.0.0.1:9870", "ready", "Bridge is ready.")
 _BRIDGE_ENV = ("ZOTERO_BRIDGE_TOKEN", "BRIDGE_AUTH_TOKEN", "BRIDGE_TOKEN", "BRIDGE_SERVER_URL")
 
@@ -130,6 +133,7 @@ def _resolution(metadata=None) -> AccessResolution:
     location = AccessLocation(
         url="https://publisher.example/paper.pdf",
         access_method="institutional",
+        resolver_name="institutional",
         requires_session=True,
     )
     return AccessResolution(
@@ -184,7 +188,7 @@ def _rewrite_in_place(path):
 def _replace_by_symlink(path):
     decoy = f"{path}.decoy"
     with open(decoy, "wb") as handle:
-        handle.write(b"%PDF-1.7 attacker-controlled bytes!\n")
+        handle.write(ATTACKER)
     os.unlink(path)
     os.symlink(decoy, path)
 
@@ -205,7 +209,7 @@ async def test_auto_ingest_returns_the_ingested_caller_owned_copy(bridge_artifac
 
     def _ingest(**kwargs):
         ingested["path"] = kwargs["file_path"]
-        return IngestResult(item_key="INGESTED")
+        return IngestResult(item_key="INGESTED", attachment_status="stored")
 
     result, ingest, downloader_class = await _acquire_with_ingest(bridge_result, _ingest)
 
@@ -232,7 +236,11 @@ async def test_auto_ingest_failure_still_returns_caller_owned_copy(bridge_artifa
         bridge_result, lambda **_kwargs: PipelineError(step="ingest", code="INGEST_FAILED", message="write failed")
     )
 
-    assert result["status"] == "complete"
+    # The verified download is still returned, but the failed ingest keeps the
+    # overall outcome from being reported as success.
+    assert result["status"] == "partial"
+    assert result["download_status"] == "complete"
+    assert result["zotero_ingest"]["status"] == "failed"
     assert "zotero_item_key" not in result
     _assert_caller_owned_verified_copy(Path(result["file_path"]), bridge_result, caller_root)
     ingest.assert_called_once()
@@ -302,9 +310,12 @@ def test_explicit_invalid_token_is_configured_but_invalid(monkeypatch, auth_toke
 
 
 def _direct_downloader(tmp_path):
+    (tmp_path / "direct.pdf").write_bytes(make_pdf("direct"))
     downloader = MagicMock()
     downloader.download = AsyncMock(
-        return_value=ArtifactDownload(file_path=tmp_path / "direct.pdf", content_type="application/pdf", size_bytes=1)
+        return_value=ArtifactDownload(
+            file_path=tmp_path / "direct.pdf", content_type="application/pdf", size_bytes=len(make_pdf("direct"))
+        )
     )
     return downloader
 
@@ -325,7 +336,7 @@ async def test_unconfigured_bridge_uses_documented_direct_download_channel(monke
     assert result["status"] == "complete"
     assert result["message"] == "Downloaded via HTTP"
     assert result["file_path"] == str(tmp_path / "direct.pdf")
-    assert "bridge_session" not in result["provenance"]
+    assert result["provenance"]["bridge_session"] is None  # absent fields are reported as null
     downloader_class.assert_called_once()
     # The direct channel must actually fetch the resolved location, not just
     # be constructed.

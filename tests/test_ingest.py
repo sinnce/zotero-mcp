@@ -124,7 +124,9 @@ def test_same_name_attachment_with_other_bytes_is_preserved(tmp_path):
 
     result = ingest_paper(zot, zot, title="Paper", doi=DOI, file_path=path)
 
-    assert result.attachment_error.code == "ATTACHMENT_CONFLICT"
+    # One PDF per parent: a different existing PDF is an explicit, non-retryable conflict.
+    assert result.attachment_error.code == "ATTACHMENT_EXISTS_DIFFERENT_BYTES"
+    assert result.attachment_error.recoverable is False
     assert result.attachment_key == "ATTACH01"
     zot.create_items.assert_not_called()
     zot.upload_attachments.assert_not_called()

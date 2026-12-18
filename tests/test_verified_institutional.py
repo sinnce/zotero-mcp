@@ -156,6 +156,28 @@ async def test_acquisition_only_reopens_without_publisher_or_zotero(case):
 
 
 @pytest.mark.asyncio
+async def test_library_failure_is_never_reported_as_success(case, monkeypatch):
+    # Download and persistence are separate: a verified, acknowledged download
+    # whose library write cannot be verified fails the call with no receipt.
+    run, remote, path = case
+    profile = json.loads(path.read_text())
+    profile["library"] = {"fixture": "synthetic"}
+    path.write_text(json.dumps(profile))
+    library = importlib.import_module("zotero_mcp.acquisition.institutional_library")
+    monkeypatch.setattr(library, "validate_library_spec", lambda spec, title: None)
+
+    def refuse(*args):
+        raise library.LibraryVerificationError("ZOTERO_LIBRARY_UNVERIFIED")
+
+    monkeypatch.setattr(library, "store_verified_pdf", refuse)
+
+    result = await run(auto_ingest=True)
+
+    assert result == {"status": "failed", "error_code": "ZOTERO_LIBRARY_UNVERIFIED"}
+    assert remote["downloads"] == 1
+
+
+@pytest.mark.asyncio
 async def test_lost_ack_uses_original_verified_file(case):
     run, remote, _ = case
     remote["lose_ack"] = True

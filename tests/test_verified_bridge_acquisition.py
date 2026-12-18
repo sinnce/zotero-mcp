@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from conftest import make_pdf
 
 from zotero_mcp.acquisition.async_bridge_client import AsyncBridgeClient
 from zotero_mcp.acquisition.bridge_client import (
@@ -29,7 +30,7 @@ REQUEST = "11111111-1111-4111-8111-111111111111"
 TRANSFER = "22222222-2222-4222-8222-222222222222"
 DOI = "10.5555/pkb46"
 URL = "https://fixture.example/p.pdf"
-PDF = b"%PDF-1.4\nsynthetic fixture\n%%EOF\n"
+PDF = make_pdf("verified bridge fixture")
 BASE = "http://127.0.0.1:43210"
 
 
@@ -162,13 +163,14 @@ async def test_acquire_tool_recovers_exact_owned_job_before_resolver_after_lost_
     location = AccessLocation(
         url=URL,
         access_method="institutional",
+        resolver_name="institutional",
         requires_session=direct_paywall,
         session_kind="libproxy" if direct_paywall else None,
     )
     resolver = AsyncMock(return_value=AccessResolution("doi", DOI, [location], location, {"title": "Synthetic paper"}))
     monkeypatch.setattr(tool, "resolve_access", resolver)
     monkeypatch.setattr(tool, "ArtifactDownloader", Mock(side_effect=AssertionError("unexpected direct download")))
-    ingest = Mock(return_value=IngestResult(item_key="fixture-item"))
+    ingest = Mock(return_value=IngestResult(item_key="fixture-item", attachment_status="stored"))
     monkeypatch.setattr(tool, "_run_auto_ingest", ingest)
     json_module = json
     saved = {}
