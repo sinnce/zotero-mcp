@@ -9,6 +9,7 @@ import mimetypes
 import os
 import re
 import stat
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -30,10 +31,25 @@ def _key(*parts: str) -> str:
     return "".join(chars)
 
 
-def _records(zot, method, *args):
+class PreflightTimeout(ValueError):
+    """The inventory scan passed its aggregate deadline; nothing about the library is known."""
+
+
+def _in_time(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise PreflightTimeout("Zotero inventory scan exceeded its deadline")
+
+
+def _records(zot, method, *args, deadline=None):
+    for _, data in _record_rows(zot, method, *args, deadline=deadline):
+        yield data
+
+
+def _record_rows(zot, method, *args, deadline=None):
     seen = set()
     first_version = None
     for start in range(0, _PAGE_SIZE * _MAX_PAGES, _PAGE_SIZE):
+        _in_time(deadline)  # Before every page request: bounds the scan, not one HTTP call.
         batch = method(*args, start=start, limit=_PAGE_SIZE)
         if not isinstance(batch, list) or len(batch) > _PAGE_SIZE:
             raise ValueError("Unexpected Zotero inventory response")
@@ -53,7 +69,7 @@ def _records(zot, method, *args):
                 raise ValueError("Inconsistent Zotero inventory")
             seen.add(key)
             if not data.get("deleted"):
-                yield data
+                yield row, data
         if len(batch) < _PAGE_SIZE:
             return
     raise ValueError("Zotero inventory exceeds the ingest pagination limit")
@@ -72,10 +88,10 @@ def _matches(data, doi, arxiv_id):
     )
 
 
-def _duplicate(zot, doi, arxiv_id):
+def _duplicate(zot, doi, arxiv_id, deadline=None):
     # Zotero quick search does not search the DOI field. Check top-level item
     # data; a search failure must never authorize a new write.
-    keys = [data["key"] for data in _records(zot, zot.top) if _matches(data, doi, arxiv_id)]
+    keys = [data["key"] for data in _records(zot, zot.top, deadline=deadline) if _matches(data, doi, arxiv_id)]
     if len(keys) > 1:
         raise ValueError("Multiple Zotero items match the paper identifier")
     return keys[0] if keys else None
@@ -613,3 +629,157 @@ def ingest_paper(
         if result.attachment_error and not expected_key:
             result.attachment_error.recoverable = False
     return result
+
+
+# Verified institutional ingest -------------------------------------------------
+#
+# Linux is the only Zotero writer for an institutional transfer. These helpers
+# keep one parent per DOI with one PDF, and a provenance note whose key is
+# derived from (parent, sha256), so a later job can tell that the stored PDF is
+# the verified one without asking any publisher. The write itself is
+# ``ingest_paper`` with its one-PDF-per-parent rule; these only look.
+
+_VERIFIED_PDF_WINDOW = 1024
+
+
+def provenance_note_key(parent: str, sha256: str) -> str:
+    return _key("ingest-provenance", parent, sha256)
+
+
+def _enclosure_length(row):
+    """The stored file size Zotero reports in ``links.enclosure.length``, if any."""
+    links = row.get("links")
+    enclosure = links.get("enclosure") if isinstance(links, dict) else None
+    length = enclosure.get("length") if isinstance(enclosure, dict) else None
+    return length if type(length) is int and length >= 0 else None
+
+
+def _children(zot, parent, deadline=None, sizes=None):
+    """Attachments and notes of ``parent``; ``sizes`` (a dict) receives reported file sizes."""
+    rows = []
+    for row, data in _record_rows(zot, zot.children, parent, deadline=deadline):
+        if data.get("parentItem") == parent:
+            rows.append(data)
+            if sizes is not None and _enclosure_length(row) is not None:
+                sizes[data["key"]] = _enclosure_length(row)
+    attachments = [data for data in rows if data.get("itemType") == "attachment"]
+    notes = {data["key"]: data for data in rows if data.get("itemType") == "note"}
+    return attachments, notes
+
+
+def _declares_pdf(data):
+    mime = (data.get("contentType") or "").lower()
+    return "pdf" in mime or "acrobat" in mime or data.get("filename", "").lower().endswith(".pdf")
+
+
+class ExistingPdfUnverified(ValueError):
+    """A PDF is stored under the DOI's parent, but it cannot be verified as the article.
+
+    It is neither a duplicate (that needs verified bytes) nor room for a new
+    download (the one-PDF-per-parent rule would refuse a second PDF).
+    """
+
+
+def _stored_pdfs(zot, attachments, deadline=None, max_bytes=None, sizes=None):
+    """Every child that is a PDF by its metadata or by its stored bytes, with those bytes.
+
+    A linked PDF is outside Zotero storage and cannot be verified: it is refused.
+    With ``max_bytes``, a file Zotero reports (``sizes``) as larger is refused
+    before it is read, PDF or not (unread bytes cannot be ruled out as a PDF);
+    a PDF found larger after the read is refused too.
+    """
+    found = []
+    for data in attachments:
+        declared = _declares_pdf(data)
+        if data.get("linkMode") not in _IMPORTED:
+            if declared:
+                raise ExistingPdfUnverified("The parent has a linked PDF")
+            continue
+        _in_time(deadline)
+        if max_bytes is not None and (sizes or {}).get(data["key"], 0) > max_bytes:
+            raise ExistingPdfUnverified("The parent stores a file over the size limit")
+        body = _stored_bytes(zot, data["key"])
+        if declared or (body is not None and b"%PDF-" in body[:_VERIFIED_PDF_WINDOW]):
+            if max_bytes is not None and body is not None and len(body) > max_bytes:
+                raise ExistingPdfUnverified("The parent stores a PDF over the size limit")
+            found.append((data, body))
+    return found
+
+
+def verified_pdf_preflight(
+    zot, doi: str, verify, deadline: float | None = None, max_bytes: int | None = None
+) -> dict | None:
+    """The verified stored PDF for ``doi``, or ``None`` when the library has no PDF for it.
+
+    Any stored PDF under the DOI's parent ends an institutional request before
+    dispatch: the one-PDF-per-parent rule would refuse a second one. It is a
+    duplicate only after ``verify(body)`` (the verifier new downloads pass)
+    accepts its stored bytes; ``verify`` returns the article proof or raises.
+    A PDF that cannot be verified (linked, missing file, more than one, or bytes
+    the verifier refuses as ``ExistingPdfUnverified``) raises
+    ``ExistingPdfUnverified``. ``provenance_note_key`` is set when the stored
+    bytes are the ones a verified transfer recorded. ``deadline`` (monotonic)
+    bounds the whole inventory scan with ``PreflightTimeout``; it is checked
+    before every page and file request and before ``verify``, which has its own
+    worker limits. ``max_bytes`` refuses a stored PDF over it, and any file
+    Zotero reports as larger before reading it.
+    """
+    parent = _duplicate(zot, doi.strip().casefold(), None, deadline)
+    if parent is None:
+        return None
+    sizes = {}
+    attachments, notes = _children(zot, parent, deadline, sizes)
+    pdfs = _stored_pdfs(zot, attachments, deadline, max_bytes, sizes)
+    if not pdfs:
+        return None
+    (data, body), *rest = pdfs
+    if rest or body is None:
+        # More than one PDF, or a PDF entry without a stored file: not a duplicate, a conflict.
+        raise ExistingPdfUnverified("The parent has no single stored PDF")
+    _in_time(deadline)
+    article = verify(body)
+    digest = hashlib.sha256(body).hexdigest()
+    note = provenance_note_key(parent, digest)
+    return {
+        "item_key": parent,
+        "attachment_key": data["key"],
+        "sha256": digest,
+        "size_bytes": len(body),
+        "provenance_note_key": note if note in notes else None,
+        "article": article,
+    }
+
+
+def _note_html(lines: list[str]) -> str:
+    from html import escape
+
+    return "<p>" + "<br/>".join(escape(line) for line in lines) + "</p>"
+
+
+def ensure_provenance_note(zot, parent: str, sha256: str, lines: list[str]) -> str:
+    """Create, or find, the one provenance note for (parent, sha256)."""
+    key = provenance_note_key(parent, sha256)
+    marker = f"sha256: {sha256}"
+    if marker not in lines:
+        raise ValueError("Provenance note must name its digest")
+
+    def matches(data):
+        return data.get("itemType") == "note" and data.get("parentItem") == parent and marker in data.get("note", "")
+
+    _, notes = _children(zot, parent)
+    if key in notes:
+        if not matches(notes[key]):
+            raise ValueError("Provenance note key is taken by another note")
+        return key
+    return _create(zot, {"itemType": "note", "parentItem": parent, "note": _note_html(lines)}, key, matches)
+
+
+def single_pdf_readback(zot, parent: str, attachment_key: str, sha256: str, size: int) -> None:
+    """After a write: exactly one PDF under ``parent``, holding exactly these bytes."""
+    attachments, _ = _children(zot, parent)
+    pdfs = _stored_pdfs(zot, attachments)
+    if len(pdfs) != 1 or pdfs[0][0]["key"] != attachment_key:
+        raise ValueError("Parent does not hold exactly the one verified PDF")
+    body = pdfs[0][1]
+    if body is None or len(body) != size or hashlib.sha256(body).hexdigest() != sha256:
+        raise ValueError("Stored PDF differs from the verified transfer")

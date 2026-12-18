@@ -1,0 +1,52 @@
+{
+ "generator": "bridge-transfer-owner.ts canonical()",
+ "vectors": [
+  {
+   "record": {
+    "version": 1,
+    "profile_id": "pkb-mac",
+    "owner_store_id": "linux-owner",
+    "request_id": "3f2a8c1e-9b4d-4e6f-a1b2-c3d4e5f60718",
+    "transfer_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+    "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "size_bytes": 851092,
+    "kind": "adoption_intent",
+    "admitted_at": "2026-12-17T05:31:02.123Z",
+    "expires_at": "2026-12-17T05:44:59.999Z"
+   },
+   "canonical_b64": "eyJhZG1pdHRlZF9hdCI6IjIwMjYtMTItMTdUMDU6MzE6MDIuMTIzWiIsImV4cGlyZXNfYXQiOiIyMDI2LTEyLTE3VDA1OjQ0OjU5Ljk5OVoiLCJraW5kIjoiYWRvcHRpb25faW50ZW50Iiwib3duZXJfc3RvcmVfaWQiOiJsaW51eC1vd25lciIsInByb2ZpbGVfaWQiOiJwa2ItbWFjIiwicmVxdWVzdF9pZCI6IjNmMmE4YzFlLTliNGQtNGU2Zi1hMWIyLWMzZDRlNWY2MDcxOCIsInNoYTI1NiI6IjlmODZkMDgxODg0YzdkNjU5YTJmZWFhMGM1NWFkMDE1YTNiZjRmMWIyYjBiODIyY2QxNWQ2YzE1YjBmMDBhMDgiLCJzaXplX2J5dGVzIjo4NTEwOTIsInRyYW5zZmVyX2lkIjoiN2M5ZTY2NzktNzQyNS00MGRlLTk0NGItZTA3ZmMxZjkwYWU3IiwidmVyc2lvbiI6MX0="
+  },
+  {
+   "record": {
+    "version": 1,
+    "profile_id": "pkb-mac",
+    "owner_store_id": "linux-owner",
+    "request_id": "3f2a8c1e-9b4d-4e6f-a1b2-c3d4e5f60718",
+    "transfer_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+    "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "size_bytes": 851092,
+    "kind": "owned_pdf",
+    "intent_sha256": "7ced04005c175c7072dc0217b33ffc6e18411092d8cbe7bf7b13c45d36eff242"
+   },
+   "canonical_b64": "eyJpbnRlbnRfc2hhMjU2IjoiN2NlZDA0MDA1YzE3NWM3MDcyZGMwMjE3YjMzZmZjNmUxODQxMTA5MmQ4Y2JlN2JmN2IxM2M0NWQzNmVmZjI0MiIsImtpbmQiOiJvd25lZF9wZGYiLCJvd25lcl9zdG9yZV9pZCI6ImxpbnV4LW93bmVyIiwicHJvZmlsZV9pZCI6InBrYi1tYWMiLCJyZXF1ZXN0X2lkIjoiM2YyYThjMWUtOWI0ZC00ZTZmLWExYjItYzNkNGU1ZjYwNzE4Iiwic2hhMjU2IjoiOWY4NmQwODE4ODRjN2Q2NTlhMmZlYWEwYzU1YWQwMTVhM2JmNGYxYjJiMGI4MjJjZDE1ZDZjMTViMGYwMGEwOCIsInNpemVfYnl0ZXMiOjg1MTA5MiwidHJhbnNmZXJfaWQiOiI3YzllNjY3OS03NDI1LTQwZGUtOTQ0Yi1lMDdmYzFmOTBhZTciLCJ2ZXJzaW9uIjoxfQ=="
+  },
+  {
+   "record": {
+    "b": 0,
+    "a": "x",
+    "B": true,
+    "_": null,
+    "z9": -1,
+    "Z": 10485760
+   },
+   "canonical_b64": "eyJCIjp0cnVlLCJaIjoxMDQ4NTc2MCwiXyI6bnVsbCwiYSI6IngiLCJiIjowLCJ6OSI6LTF9"
+  },
+  {
+   "record": {
+    "kind": "probe",
+    "title": "Café   \u0001 \"q\" \\ /"
+   },
+   "canonical_b64": "eyJraW5kIjoicHJvYmUiLCJ0aXRsZSI6IkNhZsOpIOKAqCBcdTAwMDEgXCJxXCIgXFwgLyJ9"
+  }
+ ]
+}

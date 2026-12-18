@@ -229,7 +229,26 @@ class TestGetWriteClient:
         })
         _, write_zot = server._get_write_client(DummyContext())
         assert write_zot.library_id == "group123"
-        assert write_zot.library_type == "group"
+        assert write_zot.library_type == "groups"  # PyZotero's URL form of "group"
+
+    @pytest.mark.parametrize(
+        "override,path",
+        [
+            ({}, "/users/424242/items/top"),
+            ({"library_id": "424242", "library_type": "user"}, "/users/424242/items/top"),
+            ({"library_id": "777777", "library_type": "group"}, "/groups/777777/items/top"),
+        ],
+    )
+    def test_override_builds_the_real_pyzotero_query(self, monkeypatch, override, path):
+        from pyzotero import zotero
+
+        web = zotero.Zotero("424242", "user", "offline-test-key")
+        monkeypatch.setattr("zotero_mcp.client.get_zotero_client", lambda: FakeZotero())
+        monkeypatch.setattr("zotero_mcp.utils.is_local_mode", lambda: True)
+        monkeypatch.setattr("zotero_mcp.client.get_web_zotero_client", lambda: web)
+        monkeypatch.setattr("zotero_mcp.client.get_active_library", lambda: dict(override))
+        _, write_zot = server._get_write_client(DummyContext())
+        assert write_zot._build_query("/{t}/{u}/items/top", no_params=True) == path
 
     def test_cleared_override_no_change(self, monkeypatch):
         local = FakeZotero()
