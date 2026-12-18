@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
+import time
 import unicodedata
 import xml.etree.ElementTree as ET
 import zlib
@@ -14,6 +17,9 @@ from pathlib import Path
 
 MAX_PDF = 10 * 1024 * 1024
 _MAX_XML = 256 * 1024
+_MEMORY_CAP = 512 * 1024**2
+_WALL_TIMEOUT = 8
+_POLL_INTERVAL = 0.005
 _UNVERIFIED = "ARTICLE_IDENTITY_UNVERIFIED"
 _MISMATCH = "ARTICLE_IDENTITY_MISMATCH"
 _INVALID = "ARTICLE_PDF_INVALID"
@@ -197,16 +203,28 @@ def _inspect(body, expected_doi, expected_title, subject_citation=None):
     return {"doi": dois[0][1], "doi_source": dois[0][0], "title": titles[0][1], "title_source": titles[0][0]}
 
 
+def _limit_worker():
+    import resource
+
+    # macOS rejects (EINVAL) any RLIMIT_DATA/RLIMIT_AS below the process's existing virtual size,
+    # which the arm64 shared region puts in the hundreds of GiB. There the supervising parent
+    # enforces the memory cap on the child's physical footprint instead (see _supervise).
+    limits = [(resource.RLIMIT_CPU, 4), (resource.RLIMIT_CORE, 0)]
+    if sys.platform != "darwin":
+        limits.insert(0, (resource.RLIMIT_AS, _MEMORY_CAP))
+    for name, limit in limits:
+        _, hard = resource.getrlimit(name)
+        value = min(hard, limit) if hard != resource.RLIM_INFINITY else limit
+        resource.setrlimit(name, (value, value))
+    return [name for name, _ in limits]
+
+
 def _worker():
     try:
-        import resource
-
-        # Darwin's dyld shared-cache mappings exceed the Linux virtual-address cap.
-        memory_limit = resource.RLIMIT_DATA if sys.platform == "darwin" else resource.RLIMIT_AS
-        for name, limit in ((memory_limit, 512 * 1024**2), (resource.RLIMIT_CPU, 4), (resource.RLIMIT_CORE, 0)):
-            _, hard = resource.getrlimit(name)
-            value = min(hard, limit) if hard != resource.RLIM_INFINITY else limit
-            resource.setrlimit(name, (value, value))
+        try:
+            _limit_worker()
+        except (OSError, ValueError):
+            raise ArticleIdentityError(_UNAVAILABLE) from None
         if sys.argv[1:] == ["--check-parser"]:
             import pymupdf
 
@@ -234,6 +252,109 @@ def _worker():
     sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
 
 
+def _darwin_footprint(pid):
+    """Physical footprint of a macOS process, including compressed pages (proc_pid_rusage, RUSAGE_INFO_V0)."""
+    import ctypes
+
+    libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    libsystem.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    libsystem.proc_pid_rusage.restype = ctypes.c_int
+    info = (ctypes.c_uint64 * 12)()  # struct rusage_info_v0: 16-byte uuid, then ten uint64 fields
+    if libsystem.proc_pid_rusage(pid, 0, info) != 0:
+        raise OSError(ctypes.get_errno(), "proc_pid_rusage")
+    return int(info[9])  # ri_phys_footprint
+
+
+def _supervise(argv, payload, *, measure, cap=_MEMORY_CAP, timeout=_WALL_TIMEOUT, interval=_POLL_INTERVAL):
+    """Run the worker in its own process group and kill the group when it exceeds the memory cap or wall time.
+
+    The child receives no input until one footprint measurement has succeeded, so an unmeasurable child
+    never parses anything: that case is CAPABILITY_UNAVAILABLE. A cap or deadline kill is ARTICLE_PDF_INVALID.
+    """
+    process = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env={},
+        cwd="/",
+        start_new_session=True,
+    )
+    output = []
+
+    # Closing a pipe in the finally block can race these helpers; either error just ends the helper.
+    def feed():
+        try:
+            process.stdin.write(payload)
+            process.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    def drain():
+        try:
+            output.append(process.stdout.read())
+        except (OSError, ValueError):
+            pass
+
+    feeder = threading.Thread(target=feed, daemon=True)
+    drainer = threading.Thread(target=drain, daemon=True)
+
+    def check():
+        try:
+            footprint = measure(process.pid)
+        except ProcessLookupError:
+            # Only a child that no longer exists may go unmeasured, and then its output must end at once.
+            drainer.join(interval)
+            if drainer.is_alive():
+                raise ArticleIdentityError(_UNAVAILABLE) from None
+            return
+        except Exception:
+            raise ArticleIdentityError(_UNAVAILABLE) from None
+        if not isinstance(footprint, int) or footprint < 0:
+            raise ArticleIdentityError(_UNAVAILABLE)
+        if footprint > cap:
+            raise ArticleIdentityError(_INVALID)
+
+    try:
+        try:
+            footprint = measure(process.pid)
+        except Exception:
+            footprint = None
+        if not isinstance(footprint, int) or footprint < 0:
+            raise ArticleIdentityError(_UNAVAILABLE)
+        if footprint > cap:
+            raise ArticleIdentityError(_INVALID)
+        deadline = time.monotonic() + timeout
+        # Pipe I/O runs on helper threads so this thread alone measures, kills and reaps the child.
+        # Completion is end of output from every process holding the pipe, not the leader's exit.
+        feeder.start()
+        drainer.start()
+        while drainer.is_alive():
+            if time.monotonic() >= deadline:
+                raise ArticleIdentityError(_INVALID)
+            check()
+            drainer.join(interval)
+        if not output:
+            raise ArticleIdentityError(_INVALID)
+    finally:
+        # The leader is not reaped before this kill, so its pid still names this worker's process group.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        process.wait()
+        # A helper still blocked on a pipe holds its buffer lock; closing that stream could block here.
+        for helper, stream in ((feeder, process.stdin), (drainer, process.stdout)):
+            if not helper.is_alive():
+                try:
+                    stream.close()
+                except (OSError, ValueError):
+                    pass
+    if process.returncode != 0:
+        raise ArticleIdentityError(_INVALID)
+    return output[0]
+
+
 def _run_worker(payload, *, check_parser=False):
     if os.name != "posix":
         raise ArticleIdentityError(_UNAVAILABLE)
@@ -241,17 +362,22 @@ def _run_worker(payload, *, check_parser=False):
     if check_parser:
         argv.append("--check-parser")
     try:
-        process = subprocess.run(
-            argv,
-            input=payload,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env={},
-            cwd="/",
-            timeout=8,
-            check=True,
-        )
-        result = json.loads(process.stdout)
+        if sys.platform == "darwin":
+            stdout = _supervise(argv, payload, measure=_darwin_footprint)
+        else:
+            stdout = subprocess.run(
+                argv,
+                input=payload,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env={},
+                cwd="/",
+                timeout=_WALL_TIMEOUT,
+                check=True,
+            ).stdout
+        result = json.loads(stdout)
+    except ArticleIdentityError:
+        raise
     except OSError:
         raise ArticleIdentityError(_UNAVAILABLE) from None
     except (ValueError, subprocess.SubprocessError):
